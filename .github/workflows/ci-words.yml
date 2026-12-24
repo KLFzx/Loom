@@ -1,0 +1,44 @@
+name: Word boundaries of Foundation
+
+on:
+  push:
+    branches: [ci-words]
+
+permissions:
+  contents: read
+
+jobs:
+  words:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest, macos-latest]
+    steps:
+      - name: Program
+        shell: bash
+        run: |
+          cat > words.swift <<'S'
+          import Foundation
+          let expression = try! NSRegularExpression(pattern: "\\b", options: .useUnicodeWordBoundaries)
+          for (name, text) in [("zh", "我今天下午要去北京参加会议"), ("zh-Hant", "我今天下午要去台北參加會議"), ("ja", "明日の会議は東京駅の近くで始まります"), ("th", "ฉันจะไปกรุงเทพพรุ่งนี้"), ("lo", "ຂ້ອຍຈະໄປວຽງຈັນມື້ອື່ນ"), ("km", "ខ្ញុំនឹងទៅភ្នំពេញថ្ងៃស្អែក"), ("my", "ကျွန်တော်မနက်ဖြန်ရန်ကုန်သွားမယ်"), ("mix", "我用Telegram发消息"), ("en", "Don't forget John's 3.14 at telegram.org"), ("ru", "Привет, как дела?")] {
+              let units = text as NSString
+              let cuts = expression.matches(in: text, range: NSRange(location: 0, length: units.length)).map(\.range.location)
+              let all = [0] + cuts.filter { $0 > 0 && $0 < units.length } + [units.length]
+              print("WORDS", name, cuts.map(String.init).joined(separator: " "), "|", zip(all, all.dropFirst()).map { units.substring(with: NSRange(location: $0, length: $1 - $0)) }.joined(separator: "/"))
+          }
+          S
+      - uses: compnerd/gha-setup-swift@main
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Linux
+        if: runner.os == 'Linux'
+        run: docker run --rm --volume "$PWD:/w" --workdir /w swift:6.2.3-noble bash -c "swiftc words.swift -o words && ./words"
+      - name: Windows and Mac
+        if: runner.os != 'Linux'
+        shell: bash
+        run: swiftc words.swift -o words.exe && ./words.exe
