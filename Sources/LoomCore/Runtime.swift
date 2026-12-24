@@ -617,9 +617,20 @@ public final class Element {
     @inline(__always)
     func updateStyle(_ body: (inout Style) -> Void) {
         var s = Style()
-        swap(&s, &storedStyle)
+        swap(&s, &styleValue)
         body(&s)
-        swap(&s, &storedStyle)
+        swap(&s, &styleValue)
+    }
+
+    func updatePose(_ key: PropKey, _ v: Value) {
+        var rare: RareBox? = nil
+        swap(&rare, &styleValue.rare)
+        Style.applyPose(key, v, to: &rare)
+        swap(&rare, &styleValue.rare)
+    }
+
+    func updateOpacity(_ v: Value) {
+        styleValue.opacity = Style.opacity(v)
     }
     var storedChildren: [Element] = []
     private var storedParent: UnownedElement?
@@ -1525,7 +1536,11 @@ public final class LoomRuntime {
         hostEnvironment = HostEnvironment(inner: environment, pure: resolved.pure)
         if sourcesStarted { startSources() }
     }
-    public var profiler: LoomProfiler?
+    private var storedProfiler: LoomProfiler?
+    public var profiler: LoomProfiler? {
+        get { storedProfiler }
+        set { storedProfiler = newValue }
+    }
     private var storedStats = Stats()
     private var storedLiveElements = 0
     public private(set) var stats: Stats {
@@ -2461,8 +2476,11 @@ public final class LoomRuntime {
     private func buildTree(_ i: Int) -> FastTree? {
         setTreeState(i, LoomRuntime.treeNone)
         guard case .none = exprs[i].fast, let t = FastTree.build(exprs[i].code) else { return nil }
-        if trees.isEmpty { trees = [FastTree?](repeating: nil, count: exprs.count) }
-        trees[i] = t
+        var built: [FastTree?] = []
+        swap(&built, &trees)
+        if built.isEmpty { built = [FastTree?](repeating: nil, count: exprs.count) }
+        built[i] = t
+        swap(&built, &trees)
         setTreeState(i, LoomRuntime.treeReady)
         return t
     }
@@ -2731,7 +2749,7 @@ public final class LoomRuntime {
         self.prepared = prepared
         sharedKernels = prepared?.speculativeKernels() ?? []
         self.maximumElements = min(max(1, maximumElements), LoomRuntimeLimits.elements)
-        self.profiler = profiler
+        storedProfiler = profiler
         self.sharesStaticStyles = sharesStaticStyles
         shaderTextureLayers = trust == .app ? document.meta["shaderTextureLayers"]?.asList.map { list in
             Set(list.prefix(document.nodes.count).compactMap { value in
@@ -5442,7 +5460,7 @@ public final class LoomRuntime {
                 e.updateStyle { $0.vector = index >= 0 && index < document.vectors.count ? document.vectors[index] : nil }
                 dirty.formUnion(.paintLayout)
             case .opacity:
-                e.updateStyle { $0.apply(key, v) }
+                e.updateOpacity(v)
                 if !initial { dirty.formUnion(.opacity) }
             case .anchor where e.kind == .scroll:
                 let wasBottom = e.anchorsBottom
@@ -5488,7 +5506,7 @@ public final class LoomRuntime {
                 }
                 e.updateStyle { $0.apply(key, v) }
             case .scale, .scaleX, .scaleY, .rotation, .offsetX, .offsetY:
-                e.updateStyle { $0.apply(key, v) }
+                e.updatePose(key, v)
                 if !initial { dirty.formUnion(key.affectsLayout ? .paintLayout : .transform) }
             case .font, .fontSize, .fontWeight, .monospaced, .fontDesign, .fontFeatures, .lineHeight, .lineHeightPoints, .foreground:
                 e.updateStyle { $0.apply(key, v) }
