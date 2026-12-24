@@ -6678,9 +6678,10 @@ public final class LoomRuntime {
     }
 
     @discardableResult
-    private func updateRowLocals(_ row: Element, template: RowTemplate, touched: SlotSet, changed: SlotSet, records: SlotSet = SlotSet()) -> Bool {
-        guard touched.intersects(template.reads) else {
-            if template.scoped && !touched.isEmpty { relocal(row, row.scope) }
+    private func updateRowLocals(_ row: Element, of list: Int32, template: inout RowTemplate?, touched: SlotSet, changed: SlotSet, records: SlotSet = SlotSet()) -> Bool {
+        if template == nil && !touched.isEmpty { template = rowTemplate(list, nodes[Int(list)]) }
+        guard template?.reads.intersects(touched) == true else {
+            if !touched.isEmpty && template?.scoped == true { relocal(row, row.scope) }
             Element.withEach(row.children) { c in update(c, changed: changed, localsChanged: false) }
             return false
         }
@@ -6716,7 +6717,7 @@ public final class LoomRuntime {
     }
 
     @discardableResult
-    private func updateMatchedRow(_ row: Element, template: RowTemplate, locals: [Value], outer: inout OuterLocalChanges, changed: SlotSet) -> Bool {
+    private func updateMatchedRow(_ row: Element, of list: Int32, template: inout RowTemplate?, locals: [Value], outer: inout OuterLocalChanges, changed: SlotSet) -> Bool {
         let itemSlot = locals.count - 2
         let scope = row.scope
         guard itemSlot >= 0, scope.count == locals.count, LazyEdit.same(scope[itemSlot], locals[itemSlot]) else {
@@ -6730,18 +6731,18 @@ public final class LoomRuntime {
             scope.set(itemSlot + 1, locals[itemSlot + 1])
             touched.insert(itemSlot + 1)
         }
-        return updateRowLocals(row, template: template, touched: touched, changed: changed)
+        return updateRowLocals(row, of: list, template: &template, touched: touched, changed: changed)
     }
 
     private func updateRowsForOuterLocals(_ e: Element, base: Int, changed: SlotSet) {
         let node = nodes[Int(e.node)]
         var outer = OuterLocalChanges(rowLocals(e, node: node, item: .null, index: 0).prefix(base))
-        let template = rowTemplate(e.node, node)
+        var template: RowTemplate?
         Element.withEach(e.children) { row in
             let before = stats.evaluations
             if row.kind == .group, row.scope !== e.scope, row.scope.count >= base + 2 {
                 let records = localPatchRecords.isEmpty ? SlotSet() : recordLocalsKept(row.scope)
-                updateRowLocals(row, template: template, touched: outer.apply(to: row.scope), changed: changed, records: records)
+                updateRowLocals(row, of: e.node, template: &template, touched: outer.apply(to: row.scope), changed: changed, records: records)
             } else {
                 if row.kind == .group { row.scope.copyPrefix(from: e.scope, count: base) }
                 updateElement(row, changed: changed, localsChanged: true, force: false)
@@ -6898,8 +6899,10 @@ public final class LoomRuntime {
             if dirtyHi >= idx { dirtyHi -= 1 }
             dirtyLo = Swift.min(dirtyLo, idx)
             dirtyHi = Swift.max(dirtyHi, idx - 1)
-            shiftLo = Swift.min(shiftLo, idx)
-            shiftHi = Int.max
+            if idx < rows.count - 1 {
+                shiftLo = Swift.min(shiftLo, idx)
+                shiftHi = Int.max
+            }
             if insertedLo <= insertedHi {
                 if idx < insertedLo { insertedLo -= 1 }
                 if idx <= insertedHi { insertedHi -= 1 }
@@ -6910,8 +6913,10 @@ public final class LoomRuntime {
             if dirtyHi >= idx { dirtyHi += 1 }
             dirtyLo = Swift.min(dirtyLo, idx)
             dirtyHi = Swift.max(dirtyHi, idx)
-            shiftLo = Swift.min(shiftLo, idx + 1)
-            shiftHi = Int.max
+            if idx < rows.count {
+                shiftLo = Swift.min(shiftLo, idx + 1)
+                shiftHi = Int.max
+            }
             if !removedStash.isEmpty {
                 let k = rowKey(node, locals: rowLocals(e, node: node, item: item, index: idx), item: item)
                 if var bucket = removedStash[k], !bucket.isEmpty {
@@ -6919,6 +6924,7 @@ public final class LoomRuntime {
                     if bucket.isEmpty { removedStash.removeValue(forKey: k) } else { removedStash[k] = bucket }
                     match.row.scope.set(itemSlot, item)
                     shiftLo = Swift.min(shiftLo, idx)
+                    shiftHi = Int.max
                     noteRowUpdate(match.row, fields: nil)
                     if insertedLo <= insertedHi {
                         if idx <= insertedLo { insertedLo += 1 }
@@ -7057,8 +7063,8 @@ public final class LoomRuntime {
         if !e.children.isEmpty && shiftLo <= shiftHi {
             let hi = Swift.min(shiftHi, newCount - 1)
             let smallShift = hi >= shiftLo && hi - shiftLo + 1 <= 4
-            let readsIndex = rowsReadIndex(e.node, node)
-            let actionsReadIndex = !readsIndex && (smallShift || rowsActionsReadIndex(e.node, node))
+            let readsIndex = shiftLo <= hi && rowsReadIndex(e.node, node)
+            let actionsReadIndex = shiftLo <= hi && !readsIndex && (smallShift || rowsActionsReadIndex(e.node, node))
             let stepCount = batch.ops.count
             var scanned = 0
             func syncRow(at idx: Int) {
@@ -7227,11 +7233,15 @@ public final class LoomRuntime {
             case let .remove(idx):
                 let row = children.remove(at: idx)
                 removedStash[row.key, default: []].append(row)
-                shiftLo = Swift.min(shiftLo, idx)
-                shiftHi = Int.max
+                if idx < children.count {
+                    shiftLo = Swift.min(shiftLo, idx)
+                    shiftHi = Int.max
+                }
             case let .insert(idx, item):
-                shiftLo = Swift.min(shiftLo, idx + 1)
-                shiftHi = Int.max
+                if idx < children.count {
+                    shiftLo = Swift.min(shiftLo, idx + 1)
+                    shiftHi = Int.max
+                }
                 var matched: Element? = nil
                 if !removedStash.isEmpty {
                     let k = rowKey(node, locals: rowLocals(e, node: node, item: item, index: idx), item: item)
@@ -7244,6 +7254,7 @@ public final class LoomRuntime {
                     row.scope.set(itemSlot, item)
                     children.insert(row, at: idx)
                     shiftLo = Swift.min(shiftLo, idx)
+                    shiftHi = Int.max
                     noteRowUpdate(row, fields: nil)
                 } else {
                     let savedLocal = localPatchLocal
@@ -7272,8 +7283,8 @@ public final class LoomRuntime {
         if shiftLo <= shiftHi && !children.isEmpty {
             let hi = Swift.min(shiftHi, children.count - 1)
             let smallShift = hi >= shiftLo && hi - shiftLo + 1 <= 4
-            let readsIndex = rowsReadIndex(e.node, node)
-            let actionsReadIndex = !readsIndex && (smallShift || rowsActionsReadIndex(e.node, node))
+            let readsIndex = shiftLo <= hi && rowsReadIndex(e.node, node)
+            let actionsReadIndex = shiftLo <= hi && !readsIndex && (smallShift || rowsActionsReadIndex(e.node, node))
             if shiftLo <= hi {
                 for idx in shiftLo...hi {
                     let row = children[idx]
@@ -7333,7 +7344,7 @@ public final class LoomRuntime {
             var locals = rowLocals(e, node: node, item: .null, index: 0)
             let itemSlot = locals.count - 2
             var outer = OuterLocalChanges(locals.prefix(itemSlot))
-            let template = rowTemplate(e.node, node)
+            var template: RowTemplate?
             for (i, item) in items.enumerated() {
                 locals[itemSlot] = item
                 locals[itemSlot + 1] = .int(i)
@@ -7344,7 +7355,7 @@ public final class LoomRuntime {
                 }
                 let (row, h) = old.payloads[index]
                 let before = stats.evaluations
-                let rowChanged = updateMatchedRow(row, template: template, locals: locals, outer: &outer, changed: changed)
+                let rowChanged = updateMatchedRow(row, of: e.node, template: &template, locals: locals, outer: &outer, changed: changed)
                 if stats.evaluations != before { stats.rowUpdates += 1 }
                 recomputeSubtree(row)
                 rows[i] = row
@@ -8076,7 +8087,7 @@ public final class LoomRuntime {
         let itemSlot = base, indexSlot = base + 1
         let outer = rowLocals(e, node: node, item: .null, index: 0).prefix(base)
         var outerChanges = OuterLocalChanges(outer)
-        let template = rowTemplate(e.node, node)
+        var template: RowTemplate?
         let keyNeedsEval = rowKeyNeedsEval(node)
         var kept: [(row: Element, from: Int, to: Int)] = []
         kept.reserveCapacity(e.children.count)
@@ -8151,7 +8162,7 @@ public final class LoomRuntime {
                     row.scope.set(indexSlot, .int(j))
                     touched.insert(indexSlot)
                 }
-                updateRowLocals(row, template: template, touched: touched, changed: changed)
+                updateRowLocals(row, of: e.node, template: &template, touched: touched, changed: changed)
             }
             recomputeSubtree(row)
         }
@@ -8350,7 +8361,7 @@ public final class LoomRuntime {
         var locals = rowLocals(e, node: node, item: .null, index: 0)
         let itemSlot = locals.count - 2
         var outer = OuterLocalChanges(locals.prefix(itemSlot))
-        let template = rowTemplate(e.node, node)
+        var template: RowTemplate?
         for (i, item) in items.enumerated() {
             locals[itemSlot] = item
             locals[itemSlot + 1] = .int(i)
@@ -8379,7 +8390,7 @@ public final class LoomRuntime {
             if let row = match {
                 if !structural && (i >= current.count || current[i] !== row) { structural = true }
                 let before = stats.evaluations
-                updateMatchedRow(row, template: template, locals: locals, outer: &outer, changed: changed)
+                updateMatchedRow(row, of: e.node, template: &template, locals: locals, outer: &outer, changed: changed)
                 if stats.evaluations != before { stats.rowUpdates += 1 }
                 recomputeSubtree(row)
                 if !inOrder { next.append(row) }
