@@ -1,0 +1,76 @@
+name: Words without spaces
+
+on:
+  push:
+    branches: [ci-loom-words]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TESTS: 'WordsWithoutSpaces|HostViewMembersTests|LoomUIPortableTests\.(Portable)?Text(Editor|Input)'
+
+jobs:
+  words:
+    name: Swift 6.2 on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+      - name: Import Swift signing keys for Swiftly
+        if: runner.os == 'Linux'
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@main
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - run: swift --version
+      - name: Tests of the text editor and of double clicks
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608 --filter "$TESTS" 2>&1 | tee tests.txt
+          else
+            swift test --filter "$TESTS" 2>&1 | tee tests.txt
+          fi
+          grep -q "testEachWordIsAStepAndAClick" tests.txt
+          grep -q "testKeysTakeOneWordOfATextWithoutSpaces" tests.txt
+          grep -q "testADoubleClickPicksAWord" tests.txt
+          grep -q "testADoubleClickTakesWhatAppKitTakes" tests.txt
+      - name: Eleven tests must fail without the change
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          git checkout 6010df82e8949479ee85b69774cf5a98ad4a8e59 -- Sources/LoomUI
+          sed -i 's/^        text\.unicodeScalars\.contains { scalar in/        false \&\& text.unicodeScalars.contains { scalar in/' Sources/LoomCore/WordsWithoutSpaces.swift
+          test "$(git diff --name-only | grep -c WordsWithoutSpaces)" = 1
+          letter=testADoubleClickInsideALetterTakesItsWholeWord
+          if swift test --filter "$TESTS" --skip "$letter" > before.txt 2>&1; then cat before.txt; exit 1; fi
+          grep -E "error:|Executed" before.txt | cut -c1-300
+          failures() { grep -oE "error: [A-Za-z.]*Tests\.test\w+" "$1" | sort -u || true; }
+          comm -13 <(failures tests.txt) <(failures before.txt) > failed.txt
+          cat failed.txt
+          for test in testEachWordIsAStepAndAClick testMarksBelongToTheStepBesideThem testOtherWordsStayWholeNextToChinese testACaretInsideAWordOrALetterMovesToTheEndOfThatWord testALongTextIsCutLikeAShortOne testWordsInSeveralParagraphs testADoubleClickOnATextTakesOneWord testKeysTakeOneWordOfATextWithoutSpaces testADoubleClickPicksAWord testADoubleClickTakesAWordOrAllSpaces; do
+            grep -q "$test" failed.txt
+          done
+          test "$(wc -l < failed.txt)" = 10
+          if swift test --skip-build --filter "$letter" > letter.txt 2>&1; then cat letter.txt; exit 1; fi
+          grep -q "$letter" letter.txt
+          grep -E "error:|Fatal|Executed" letter.txt | cut -c1-300 || true
