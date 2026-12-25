@@ -1,0 +1,201 @@
+name: Pictures of the interface direction
+
+on:
+  push:
+    branches: [ci-loom-direction-pictures]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: fe095f752eeb471941e23c769666250371db29b3
+
+jobs:
+  pictures:
+    name: Before and after on Ubuntu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+      - name: Install GPUI Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-core imagemagick libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config
+      - name: Import Swift signing keys for Swiftly
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        with:
+          swift-version: '6.2.3'
+      - name: Build the renderer
+        working-directory: Devkit/gpui
+        run: cargo rustc --release --locked --lib --crate-type cdylib --features capture -- -C link-arg=-Wl,-soname,libloom_gpui.so
+      - name: Add the test that saves pictures
+        run: |
+          cat > Devkit/desktop/Tests/LoomDesktopTests/DirectionPictures.swift <<'SWIFT'
+          @testable import LoomDesktop
+          import CLoomHost
+          import Foundation
+          import LoomCompiler
+          import LoomCore
+          import LoomNavigation
+          import LoomUI
+          import XCTest
+
+          final class DirectionPictures: XCTestCase {
+              private static var steps: [() -> Void] = []
+              private static var settle: (() -> Void)?
+
+              final class Pane: LoomSplitPane {
+                  let splitPaneSlot: LoomSplitSlot
+                  let document: LoomView
+                  init(_ document: LoomView) { (self.document, splitPaneSlot) = (document, LoomSplitSlot(document)) }
+                  func splitPaneSetSlot(leading: CGFloat, trailing: CGFloat) {
+                      let turned = document.userInterfaceLayoutDirection == .rightToLeft
+                      document.runtime.set("leading", .double(Double(turned ? trailing : leading)))
+                      document.runtime.set("trailing", .double(Double(turned ? leading : trailing)))
+                      document.updateNow()
+                  }
+                  func splitPaneDidAppear(_ animated: Bool) {}
+                  func splitPaneDidDisappear(_ animated: Bool) {}
+              }
+
+              static let list = """
+              VStack(spacing: 0, alignment: .leading) {
+                  for row in [["name": "مريم", "text": "أراك غدا", "color": "#ff8a65"], ["name": "يوسف", "text": "شكرا لك", "color": "#4db6ac"], ["name": "ليلى", "text": "وصلت الصور", "color": "#9575cd"]] key row.name {
+                      HStack(spacing: 10) {
+                          Circle().fill(row.color).frame(width: 40, height: 40)
+                          VStack(spacing: 2, alignment: .leading) { Text(row.name).fontSize(15).fontWeight("semibold").color("#000000") Text(row.text).fontSize(13).color("#808080") }
+                          Spacer()
+                          Text("12:30").fontSize(12).color("#808080")
+                      }.padding(h: 10, v: 9).fillWidth()
+                  }
+                  Spacer()
+              }.background("#ffffff").fillWidth().fillHeight()
+              """
+              static let page = """
+              state leading = 0
+              state trailing = 0
+              state on = true
+              HStack(spacing: 0) {
+                  Spacer().frame(width: leading)
+                  VStack(spacing: 14, alignment: .leading) {
+                      Text("الإعدادات").fontSize(20).fontWeight("bold").color("#000000")
+                      HStack(spacing: 10) { Rect().fill("#3390ec").frame(width: 28, height: 28).cornerRadius(7) Text("الإشعارات").fontSize(15).color("#000000") Spacer() Toggle(isOn: $on) }.fillWidth()
+                      HStack(spacing: 10) { Rect().fill("#43a047").frame(width: 28, height: 28).cornerRadius(7) Text("البيانات والتخزين").fontSize(15).color("#000000") Spacer() Text("٢٤").fontSize(14).color("#808080") }.fillWidth()
+                      Spacer()
+                  }.padding(18).grow()
+                  Spacer().frame(width: trailing)
+              }.background("#e8eef4").fillWidth().fillHeight()
+              """
+
+              func testPictures() throws {
+                  let folder = try XCTUnwrap(ProcessInfo.processInfo.environment["DIRECTION_PICTURES"]), size = CGSize(width: 680, height: 260)
+                  let drew = Desktop.drawsFrames, capturing = GlassHost.capturing
+                  defer { (Desktop.drawsFrames, GlassHost.capturing) = (drew, capturing) }
+                  DesktopStage.install()
+                  for (name, turns) in [("1-open", []), ("2-turned", [true]), ("3-back", [true, false])] {
+                      LoomView.setInterfaceRightToLeft(false)
+                      (Desktop.drawsFrames, GlassHost.capturing) = (false, true)
+                      let window = LoomViewWindow(size: size), context = LoomUIContext(theme: .light, localize: { $0 })
+                      func pane(_ source: String) throws -> Pane { Pane(LoomView(document: try LoomCompiler.compile(source), context: context, frame: CGRect(origin: .zero, size: size), trust: .app)) }
+                      let split = LoomSplit(frame: window.root.bounds), list = try pane(Self.list), page = try pane(Self.page)
+                      split.setProportion(LoomSplitProportion(min: 600, max: 1250), state: .dual)
+                      split.insert(pane: list, proportion: LoomSplitProportion(min: 260, max: 260), at: 0)
+                      split.insert(pane: page, proportion: LoomSplitProportion(min: 300, max: .greatestFiniteMagnitude), at: 1)
+                      window.root.addSubview(split.view)
+                      let stage = try DesktopStage(window, title: "Pictures"), file = URL(fileURLWithPath: folder + "/" + name + ".png")
+                      stage.show()
+                      Self.steps = turns.map { on in { LoomView.setInterfaceRightToLeft(on) } }
+                      Self.settle = { split.layout() }
+                      XCTAssertTrue(loom_host_capture(file.path, Float(size.width), Float(size.height), 2, { frame($0, $1, $2, $3) }, { _, _, _, _, _, _ in }, { _, _, _, _, _ in }, { _, _, _ in }, { index in
+                          let turn = Int(index) / 4
+                          if index % 4 == 0, turn > 0, turn <= DirectionPictures.steps.count { DirectionPictures.steps[turn - 1]() }
+                          DirectionPictures.settle?()
+                          Desktop.ahead += 0.5
+                          _ = RunLoop.main.run(mode: .default, before: .distantPast)
+                          loom_host_redraw()
+                          return turn <= DirectionPictures.steps.count
+                      }))
+                      let image = try XCTUnwrap(TestPNG.decode(Data(contentsOf: file))), turned = turns.last == true
+                      XCTAssertEqual([image.width, image.height], [1360, 520], name)
+                      func count(_ columns: Range<Int>, _ matches: (Int, Int, Int) -> Bool) -> Int {
+                          (0 ..< image.height).reduce(0) { sum, y in
+                              columns.reduce(sum) { sum, x in
+                                  let color = image.rgb(x, y)
+                                  return sum + (matches(color.r, color.g, color.b) ? 1 : 0)
+                              }
+                          }
+                      }
+                      let pageColumns = turned ? 0 ..< 840 : 520 ..< 1360, isMirrored = page.document.userInterfaceLayoutDirection == .rightToLeft
+                      let end = isMirrored ? pageColumns.lowerBound ..< pageColumns.lowerBound + 160 : pageColumns.upperBound - 160 ..< pageColumns.upperBound
+                      let listText = count(turned ? 840 ..< 1360 : 0 ..< 520) { max($0, $1, $2) < 60 }, pageText = count(pageColumns) { max($0, $1, $2) < 60 }
+                      let switchBlue = count(end) { $0 < 110 && $1 > 90 && $1 < 190 && $2 > 170 }
+                      print("pixels", name, "list text", listText, "page text", pageText, "switch", switchBlue, "page mirrored", isMirrored)
+                      XCTAssertGreaterThan(listText, 200, name)
+                      XCTAssertGreaterThan(pageText, 200, name)
+                      XCTAssertGreaterThan(switchBlue, 800, name)
+                      window.root.subviews.forEach { $0.removeFromSuperview() }
+                  }
+                  LoomView.setInterfaceRightToLeft(false)
+              }
+          }
+          SWIFT
+      - name: The new tests of views, pages, menus and the stage
+        run: |
+          swift test --filter 'InterfaceDirectionTests|NavigationHostTests|PortableMenuTests' 2>&1 | tee views.txt
+          grep -q testOpenViewsTurnWithTheInterfaceAndBack views.txt
+          cd Devkit/desktop
+          export LOOM_HOST_LIBRARY="$PWD/../gpui/target/release" LD_LIBRARY_PATH="$PWD/../gpui/target/release"
+          swift test --filter testAnOpenPageIsDrawnAndClickedMirrored 2>&1 | tee stage.txt
+          grep -q "testAnOpenPageIsDrawnAndClickedMirroredWhenTheInterfaceTurns' passed" stage.txt
+      - name: Pictures with the change
+        if: ${{ !cancelled() }}
+        working-directory: Devkit/desktop
+        env:
+          DIRECTION_PICTURES: ${{ github.workspace }}/after
+        run: |
+          mkdir -p "$DIRECTION_PICTURES"
+          export LOOM_HOST_LIBRARY="$PWD/../gpui/target/release" LD_LIBRARY_PATH="$PWD/../gpui/target/release"
+          swift test --filter DirectionPictures
+          test "$(find "$DIRECTION_PICTURES" -name '*.png' | wc -l)" -eq 3
+      - name: Pictures without the change
+        if: ${{ !cancelled() }}
+        working-directory: Devkit/desktop
+        env:
+          DIRECTION_PICTURES: ${{ github.workspace }}/before
+        run: |
+          mkdir -p "$DIRECTION_PICTURES"
+          export LOOM_HOST_LIBRARY="$PWD/../gpui/target/release" LD_LIBRARY_PATH="$PWD/../gpui/target/release"
+          git -C ../.. checkout "$BASE" -- Sources
+          printf '%s\n' 'import LoomNavigation' '@testable import LoomUI' 'extension LoomView { static func setInterfaceRightToLeft(_ on: Bool) { LoomNavigationStage.rightToLeft = on } }' > Tests/LoomDesktopTests/BeforeDirection.swift
+          swift test --filter DirectionPictures
+          test "$(find "$DIRECTION_PICTURES" -name '*.png' | wc -l)" -eq 3
+      - name: Pictures
+        if: ${{ !cancelled() }}
+        run: |
+          shopt -s nullglob
+          for folder in before after; do
+            montage $folder/*.png -tile 1x3 -geometry 680x+6+6 $folder.png || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: pictures
+          path: |
+            before.png
+            after.png
+            before/*.png
+            after/*.png
