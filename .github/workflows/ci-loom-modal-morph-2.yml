@@ -1,0 +1,255 @@
+name: Modal out of its control
+
+on:
+  push:
+    branches: [ci-loom-modal-morph-2]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: fe095f752eeb471941e23c769666250371db29b3
+  TESTS: 'DocumentModal|PortableMenuTests|PortablePresentationHostTests|ModalMorph|ModalHostTests|ModalSourceHoldTests|PortableNavigationTests|PortableViewPictureTests'
+
+jobs:
+  motion:
+    name: Motion on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Import Swift signing keys for Swiftly
+        if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@main
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Tests of modals
+        run: |
+          flags=()
+          [[ "$RUNNER_OS" == Windows ]] && flags=(-Xlinker /STACK:8388608)
+          MSYS2_ARG_CONV_EXCL=/STACK: swift test "${flags[@]}" --filter "$TESTS" 2>&1 | tee tests.txt
+          grep -q testAModalMovesFromItsControlToItsPlaceByTheSharedMotion tests.txt
+
+  pictures:
+    name: LoomDesktop on Ubuntu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+      - name: Install GPUI Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y imagemagick libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config
+      - name: Import Swift signing keys for Swiftly
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        with:
+          swift-version: '6.2.3'
+      - name: Build the renderer
+        working-directory: Devkit/gpui
+        run: cargo rustc --release --locked --lib --crate-type cdylib --features capture -- -C link-arg=-Wl,-soname,libloom_gpui.so
+      - name: Add the test that saves pictures
+        run: |
+          cat > Devkit/desktop/Tests/LoomDesktopTests/MorphPictures.swift <<'SWIFT'
+          @testable import LoomDesktop
+          import CLoomHost
+          import Foundation
+          import LoomCompiler
+          import LoomCore
+          import LoomNavigation
+          import LoomUI
+          import XCTest
+
+          final class MorphPictures: XCTestCase {
+              final class Card: LoomDocumentModalContent {
+                  let document: LoomView, chrome: Document
+                  var view: LoomPlatformView { document }
+                  var modalFrame = CGRect(x: 0, y: 0, width: 320, height: 250), modalSize = CGSize(width: 320, height: 250)
+                  let modalTraits = LoomDocumentModal.Traits(), modalCornerRadius: CGFloat = 20, modalBackgroundColor: LoomColor? = .white
+                  init(_ document: LoomView, _ chrome: Document) { (self.document, self.chrome) = (document, chrome); document.frame = modalFrame }
+                  func modalChrome(bounds: CGSize) -> LoomDocumentModal.Chrome { .init(document: chrome, state: ["requested": LoomDocumentModal.requested(modalSize), "bw": .double(bounds.width), "bh": .double(bounds.height)], context: document.context) }
+                  func modalAttach(_ modal: LoomDocumentModal?, window: LoomHostWindow) {}
+                  func modalLoad() {}
+                  func modalWhenReady(_ ready: @escaping () -> Void) -> () -> Void { ready(); return {} }
+                  func modalWillAppear() {}
+                  func modalDidAppear(_ animated: Bool) {}
+                  func modalWillDisappear() {}
+                  func modalDidDisappear() {}
+                  func modalMeasure(_ size: CGSize) {}
+                  func modalLayout(_ frame: CGRect, duration: Double?, curve: String) { document.frame = frame }
+                  func modalDidResize(_ size: CGSize, animated: Bool) {}
+                  func modalPerform(_ action: String, _ arguments: [Value], in modal: LoomDocumentModal) -> LoomDocumentModal.KeyResult? { nil }
+                  func modalFirstResponder() -> LoomFocusTarget? { document }
+              }
+
+              static let page = """
+              ZStack(alignment: .topLeading) {
+                  Rect().fill("#cfe3f5").fillWidth().fillHeight()
+                  VStack(spacing: 8, alignment: .leading) {
+                      for line in ["Are you coming on Saturday?", "Yes! Should I bring something?", "Maybe a small gift :)"] key line {
+                          Text(line).fontSize(15).color("#000000").padding(10).background("#ffffff").cornerRadius(14)
+                      }
+                  }.margin(leading: 16, top: 16)
+              }.fillWidth().fillHeight()
+              """
+              static let button = "ZStack { Rect().fill(\"#3390ec\").fillWidth().fillHeight().cornerRadius(18) Text(\"Send a gift\").fontSize(15).color(\"#ffffff\") }.fillWidth().fillHeight()"
+              static let list = """
+              VStack(spacing: 0, alignment: .leading) {
+                  Spacer().frame(height: 50)
+                  for name in ["Cake", "Balloon", "Flowers", "Star"] key name { HStack(spacing: 12) { Circle().fill("#ffb74d").frame(width: 32, height: 32) Text(name).fontSize(16).color("#000000") }.frame(height: 48).padding(leading: 18) }
+              }.fillWidth().fillHeight()
+              """
+              static let chrome = """
+              state requested = nil
+              state bw = 0
+              state bh = 0
+              state moves = nil
+              state level = 1
+              state morphing = false
+              on present(steps, layer) { moves = ["done": "chrome", "chrome": ["duration": 0.15, "opacity": [0, 1]]] }
+              on dismiss(kind, layer) {
+                  level = 0
+                  moves = kind == "morph" ? nil : ["done": "chrome", "chrome": ["duration": 0.15, "opacity": [1, 0]]]
+              }
+              ZStack {
+                  Rect().fill("#00000050").fillWidth().fillHeight().opacity(level)
+                  ZStack(alignment: .topLeading) {
+                      Spacer().frame(width: requested[0], height: requested[1]).id("modal.page")
+                      Media("modal:content").frame(width: requested[0], height: requested[1]).id("modal.content")
+                      Text("Choose a gift").fontSize(17).fontWeight("bold").color("#000000").margin(leading: 18, top: 16).aboveNatives()
+                  }.background("#ffffff").cornerRadius(20).shadow(color: "black", radius: morphing ? 0 : 20, x: 0, y: 0, opacity: morphing ? 0 : 0.3).id("modal.container")
+              }.frame(width: bw, height: bh)
+              """
+
+              func testPictures() throws {
+                  let folder = try XCTUnwrap(ProcessInfo.processInfo.environment["MORPH_PICTURES"]), size = CGSize(width: 560, height: 420)
+                  prepareDesktopText()
+                  DesktopStage.install()
+                  let drew = Desktop.drawsFrames
+                  Desktop.drawsFrames = true
+                  defer { Desktop.drawsFrames = drew }
+                  let window = LoomViewWindow(size: size), context = LoomUIContext(theme: .light, localize: { $0 })
+                  func view(_ source: String, _ frame: CGRect) throws -> LoomView { LoomView(document: try LoomCompiler.compile(source), context: context, frame: frame, trust: .app) }
+                  let page = try view(Self.page, CGRect(origin: .zero, size: size)), button = try view(Self.button, CGRect(x: 16, y: 364, width: 130, height: 36))
+                  button.cornerRadius = 18
+                  window.root.addSubview(page)
+                  window.root.addSubview(button)
+                  let stage = try DesktopStage(window, title: "Pictures")
+                  stage.show()
+                  func draw(after seconds: Double) {
+                      Desktop.ahead += seconds
+                      frame(Float(size.width), Float(size.height), 1, LoomHostClock.now)
+                  }
+                  func settle() { for _ in 0 ..< 4 { _ = RunLoop.main.run(mode: .default, before: .distantPast); draw(after: 0.5) } }
+                  func save(_ name: String) throws {
+                      let image = try XCTUnwrap(stage.screen.picture(of: XCTUnwrap(stage.screen.runtime.root), scale: 2))
+                      var bytes = Data("P6 \(image.width) \(image.height) 255\n".utf8)
+                      for y in 0 ..< image.height { for x in 0 ..< image.width { let at = y * image.bytesPerRow + x * 4; bytes.append(contentsOf: [image.pixels[at + 2], image.pixels[at + 1], image.pixels[at]]) } }
+                      try bytes.write(to: URL(fileURLWithPath: folder + "/" + name + ".ppm"))
+                      let corner = 20 * image.bytesPerRow + (image.width - 20) * 4
+                      XCTAssertNotEqual(Array(image.pixels[corner ..< corner + 3]), [255, 255, 255], "the page behind the modal is gone in \(name)")
+                  }
+                  settle()
+                  try save("0-control")
+                  let modal = LoomDocumentModal(content: Card(try view(Self.list, .zero), try LoomCompiler.compile(Self.chrome)), window: window, morphSource: { button })
+                  modal.show()
+                  draw(after: 0)
+                  for (index, step) in [0.03, 0.04, 0.05, 0.08].enumerated() {
+                      draw(after: step)
+                      try save("\(index + 1)-opening")
+                  }
+                  settle()
+                  try save("5-open")
+                  modal.dismiss()
+                  draw(after: 0)
+                  for (index, step) in [0.05, 0.05, 0.08].enumerated() {
+                      draw(after: step)
+                      try save("\(index + 6)-closing")
+                  }
+                  settle()
+                  try save("9-closed")
+              }
+          }
+          SWIFT
+      - name: Tests of the stage and pictures with the change
+        working-directory: Devkit/desktop
+        env:
+          MORPH_PICTURES: ${{ github.workspace }}/after
+        run: |
+          mkdir -p "$MORPH_PICTURES"
+          export LOOM_HOST_LIBRARY="$PWD/../gpui/target/release" LD_LIBRARY_PATH="$PWD/../gpui/target/release"
+          df -h /
+          swift test --filter DesktopStageTests > tests.txt 2>&1 || true
+          grep -E "error:|Executed|Fatal" tests.txt | cut -c1-300
+          swift test --skip-build --filter MorphPictures || touch "$RUNNER_TEMP/no-pictures"
+          test "$(find "$MORPH_PICTURES" -name '*.ppm' | wc -l)" -eq 10 || touch "$RUNNER_TEMP/no-pictures"
+          swift test --skip-build --filter 'testAModalGrows' 2>&1 | tee new.txt
+          grep -q "testAModalGrowsOutOfThePictureOfItsControlAndGoesBack.* passed" new.txt
+          grep -q "testAModalGrowsWithoutAPictureOfAProtectedControl.* passed" new.txt
+      - name: Without the change the new tests must fail, and pictures from before
+        if: ${{ !cancelled() }}
+        working-directory: Devkit/desktop
+        env:
+          MORPH_PICTURES: ${{ github.workspace }}/before
+        run: |
+          mkdir -p "$MORPH_PICTURES"
+          export LOOM_HOST_LIBRARY="$PWD/../gpui/target/release" LD_LIBRARY_PATH="$PWD/../gpui/target/release"
+          git -C ../.. rm -rq --cached Sources Devkit/desktop/Sources && rm -rf ../../Sources Sources
+          git -C ../.. checkout "$BASE" -- Sources Devkit/desktop/Sources
+          swift build --build-tests
+          swift test --skip-build --filter MorphPictures || touch "$RUNNER_TEMP/no-pictures"
+          test "$(find "$MORPH_PICTURES" -name '*.ppm' | wc -l)" -eq 10 || touch "$RUNNER_TEMP/no-pictures"
+          if swift test --skip-build --filter 'testAModalGrows' > before.txt 2>&1; then cat before.txt; exit 1; fi
+          grep -E "error:|Executed" before.txt | cut -c1-300
+          grep -q "error: .*testAModalGrowsOutOfThePictureOfItsControlAndGoesBack" before.txt
+          swift test --skip-build --filter DesktopStageTests > stage-before.txt 2>&1 || true
+          failed() { grep -oE "error: DesktopStageTests\.[A-Za-z0-9]+" "$1" | sort -u; }
+          failed stage-before.txt > failed-before.txt || true
+          failed tests.txt > failed-after.txt || true
+          comm -13 failed-before.txt failed-after.txt > failed-new.txt
+          cat failed-new.txt
+          grep -q "Executed .* tests" tests.txt
+          test ! -s failed-new.txt
+      - name: Pictures
+        if: ${{ !cancelled() }}
+        run: |
+          shopt -s nullglob
+          for folder in before after; do
+            for picture in $folder/*.ppm; do convert "$picture" "${picture%.ppm}.png"; done
+            montage $folder/*.png -tile 5x2 -geometry 560x+6+6 $folder.png || true
+          done
+          test ! -e "$RUNNER_TEMP/no-pictures"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: pictures
+          path: |
+            before.png
+            after.png
+            before/*.png
+            after/*.png
