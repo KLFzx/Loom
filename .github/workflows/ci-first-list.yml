@@ -1,0 +1,88 @@
+name: Cross-platform Loom
+
+on:
+  push:
+    branches: [ci-first-list]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    name: Swift 6.2 on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Swiftly 1.1.0 does not recognize Ubuntu 26.04.
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+      - name: Select Xcode 26.2 for the matching SDK and XCTest
+        if: runner.os == 'macOS'
+        run: sudo xcode-select --switch /Applications/Xcode_26.2.app
+      - name: Import Swift signing keys for Swiftly
+        if: runner.os == 'Linux'
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        if: runner.os != 'Windows'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@main
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - run: swift --version
+      - name: New tests alone
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608 --filter FirstListChangeTests
+          else
+            swift test --filter FirstListChangeTests
+          fi
+      - name: Build portable modules and run LoomTests
+        if: always()
+        shell: bash
+        run: |
+          flags=()
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            flags=(-Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types)
+          fi
+          for target in LoomGeometry LoomCore LoomCompiler LoomCoreAnimation; do
+            swift build --target "$target" "${flags[@]}"
+          done
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # The portable package only has LoomTests. Expanding the filter exceeds the Windows command line limit.
+            # Match the 8 MiB LoomDesktop stack for recursive VM tests. Keep Git Bash from rewriting the linker flag.
+            MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608
+          elif [[ "$RUNNER_OS" == Linux ]]; then
+            # SwiftPM passes all matching test names as one argument, limited to 128 KiB on Linux.
+            swift test --filter 'LoomTests\.[A-D]'
+            swift test --skip-build --filter 'LoomTests\.[E-K]'
+            swift test --skip-build --filter 'LoomTests\.[L-P]'
+            swift test --skip-build --filter 'LoomTests\.[Q-Z]|Loom3DPhysicsTests'
+          else
+            swift test --filter LoomTests "${flags[@]}"
+          fi
+      - name: Two of the new tests must fail without the change
+        if: always() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          git checkout af227083dd4b4ab8a9596034f2aafa6087d267ce -- Sources
+          if swift test --filter FirstListChangeTests > before.txt 2>&1; then cat before.txt; exit 1; fi
+          grep -E "error:|Executed" before.txt | cut -c1-300
+          test "$(grep -oE "error: [A-Za-z.]*FirstListChangeTests\.\w+" before.txt | sort -u | grep -c .)" = 2
+          grep -q "testRowsAreOnlyExaminedWhenAShownOuterValueChanges" before.txt
+          grep -q "testRowsAreNotExaminedWhenAnOperationMovesNoRow" before.txt
+
