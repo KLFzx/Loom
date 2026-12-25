@@ -2969,7 +2969,7 @@ public final class LoomRuntime {
         self.lazyAllowed = lazy
         self.exprs = document.exprs
         self.nodes = document.nodes
-        self.nodeReads = LoomNodeReadTable(nodes: document.nodes, exprs: document.exprs)
+        self.nodeReads = LoomNodeReadTable(document)
         let scan = projectionBatch?.scan ?? prepared?.scan ?? LoomDocumentScan(document)
         self.hasPagers = scan.hasPagers
         self.declinesFocus = scan.declinesFocus
@@ -3989,6 +3989,7 @@ public final class LoomRuntime {
     }
 
     private func findLocalPatchReads() {
+        guard trust == .app else { return }
         var reads = LoomPatchedReads()
         if localPatchLocal < LoomRuntime.bindLocalsPatch {
             reads.locals = LoomNodeReads.bit(localPatchLocal)
