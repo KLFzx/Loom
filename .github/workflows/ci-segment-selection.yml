@@ -1,0 +1,195 @@
+name: Segment selection
+
+on:
+  push:
+    branches: [ci-segment-selection]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: bbf4dd15eb8046301e05d1d616438c881ac61283
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 1
+  CARGO_PROFILE_RELEASE_LTO: 'off'
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+
+jobs:
+  rust:
+    name: loom-runtime on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
+      - name: The replaced tests ran and passed
+        working-directory: rust
+        run: |
+          cargo test --locked -p loom-runtime --lib controls::segments:: 2>&1 | tee segments.txt
+          for name in only_a_selection_change_animates_the_followed_position only_alater_selection_is_animated amissing_selection_clears_only_overlapping_segments new_content_places_only_an_overlapping_selection_again anew_position_moves_the_selection_once aposition_stays_inside_the_titles aposition_given_with_anew_selection_places_it_there exact_index_rejects_values_outside_the_titles nearest_index_clamps_values_to_the_titles only_some_controls_allow_no_selection; do
+            grep -E "^test .*::$name \.\.\. ok" segments.txt
+          done
+      - name: The whole crate, with and without the change
+        working-directory: rust
+        run: |
+          cargo test --locked --no-fail-fast -p loom-runtime > after.txt 2>&1 || true
+          git checkout "$BASE" -- runtime
+          cargo test --locked --no-fail-fast -p loom-runtime > before.txt 2>&1 || true
+          for tree in before after; do
+            echo "== $tree"; grep -E "^test result|^error" $tree.txt
+            grep -E "^test .* \.\.\. " $tree.txt | tr -d '\r' | sed -E 's/ \.\.\. ok.*/ ok/; s/ \.\.\. FAILED.*/ FAILED/; s/ \.\.\. ignored.*/ ignored/' | sort > $tree.names
+            grep FAILED $tree.names || true
+            test "$(grep -c ' ok$' $tree.names)" -gt 1000
+          done
+          diff before.names after.names > changes.txt || true
+          cat changes.txt
+          test "$(grep -c '^[<>]' changes.txt)" -eq 1
+          grep -E '^> test .*only_a_selection_change_animates_the_followed_position ok$' changes.txt
+
+  checks:
+    name: Format, clippy, bridges, unsafe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: rustfmt --edition 2024 --check rust/runtime/src/controls/segment_tests.rs
+      - run: git diff --check "$BASE" HEAD -- Sources Tests rust && scripts/unsafe-diff.sh "$BASE" HEAD
+      - run: python3 -B tools/lint-bridges --ci && python3 -B tools/test_lint_bridges.py
+      - name: Swift lines
+        run: git diff --stat "$BASE" HEAD -- Sources Tests rust && git diff --shortstat "$BASE" HEAD -- '*.swift'
+      - name: Clippy reports nothing new
+        working-directory: rust
+        run: |
+          list() { cargo clippy --locked -p loom-runtime --all-targets --message-format short 2>&1 | grep -E '^runtime.*(warning|error)' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u; }
+          cargo clippy --locked -p loom-runtime --all-targets --message-format short 2>&1 | tail -3
+          list > after.txt; git checkout "$BASE" -- runtime; touch runtime/src/lib.rs; list > before.txt
+          wc -l before.txt after.txt; grep segment_tests after.txt || true
+          diff before.txt after.txt
+
+  broken:
+    name: Broken rules fail the added test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - working-directory: rust
+        run: |
+          cat > "$RUNNER_TEMP/break.py" <<'PY'
+          import pathlib, subprocess, sys
+          path = pathlib.Path("runtime/src/controls/widgets.rs")
+          whole = path.read_text()
+          start, end = whole.index("impl SegmentSelection {"), whole.index("pub struct ToggleChoice")
+          name = "only_a_selection_change_animates_the_followed_position"
+          rules = {
+              "a followed position is always animated": ("                animated: target == index as f64,", "                animated: true,"),
+              "a new selection is never animated": ("animated: was_selected && target == index as f64", "animated: was_selected && false"),
+              "a new selection stays at the position already followed": (".filter(|p| Some(*p) != self.followed_position)\n                .map", ".map"),
+              "a followed position changes the selection": ("        self.followed_position = Some(pos);", "        self.followed_position = Some(pos);\n        self.index = Some(2);"),
+          }
+          def run():
+              out = subprocess.run(["cargo", "test", "--locked", "-p", "loom-runtime", "--lib", "controls::segments::"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+              tests = [line for line in out.splitlines() if line.startswith("test ") and " ... " in line]
+              return out, [t for t in tests if t.endswith("FAILED")], [t for t in tests if t.endswith("ok")]
+          out, failed, passed = run()
+          print("unbroken:", len(passed), "passed,", len(failed), "failed")
+          assert not failed and any(name in t for t in passed), out
+          bad = False
+          for title, (old, new) in rules.items():
+              part = whole[start:end]
+              assert part.count(old) == 1, (title, part.count(old))
+              path.write_text(whole[:start] + part.replace(old, new) + whole[end:])
+              out, failed, passed = run()
+              print("\n== " + title, *failed, sep="\n")
+              hit = any(name in t for t in failed)
+              print("caught by the added test:", hit)
+              if not hit: bad = True; print(out[-3000:])
+          path.write_text(whole)
+          sys.exit(bad)
+          PY
+          python3 "$RUNNER_TEMP/break.py"
+
+  swift:
+    name: Swift on ${{ matrix.os }}, ${{ matrix.tree }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        tree: [change]
+        include:
+          - os: ubuntu-24.04
+            tree: base
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - name: The Swift files from before
+        if: matrix.tree == 'base'
+        run: git checkout "$BASE" -- Sources Tests rust && git diff --stat "$BASE" -- Sources Tests rust
+      - name: Import Swift signing keys for Swiftly
+        if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.4.4'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Metal compiler
+        if: runner.os == 'macOS'
+        run: xcodebuild -version; xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version && swift --version
+      - name: The Rust library
+        if: runner.os != 'Windows'
+        run: bash Scripts/build-rust.sh
+      - name: The Rust library on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File Scripts\build-rust.ps1
+      - name: Every caller of the selection builds
+        run: |
+          targets="LoomCore LoomUI"
+          [[ "$RUNNER_OS" == macOS ]] || targets="$targets LoomRenderer"
+          for target in $targets; do swift build --target $target 2>&1 | tail -40; done
+      - name: Tests
+        run: |
+          flags=()
+          [[ "$RUNNER_OS" == Windows ]] && flags=(-Xlinker /STACK:8388608)
+          status=0
+          MSYS2_ARG_CONV_EXCL=/STACK: swift test "${flags[@]}" --filter 'SegmentSelectionTests|Segment|AccessibilityRulesTests|AccessibilityInfoTests|AccessibilityTreeTests|AutomationActionPolicyTests' > tests.txt 2>&1 || status=$?
+          grep -E "error:|fatal|Executed" tests.txt | cut -c1-400 | head -60 || true
+          grep -E "('|LoomTests\.)SegmentSelectionTests[. ]test.* (passed|failed)" tests.txt
+          for name in testExactIndexRejectsValuesOutsideTheTitles testNearestIndexClampsValuesToTheTitles testAValueChoosesTheNearestTitleAndOnlySomeControlsMayChooseNone; do grep -qE "$name\]?' passed" tests.txt; done
+          expected=3; [[ "${{ matrix.tree }}" == base ]] && expected=10
+          test "$(grep -cE "('|LoomTests\.)SegmentSelectionTests[. ]test.* passed" tests.txt)" -eq $expected
+          (( status == 0 )) || tail -60 tests.txt
+          exit $status
