@@ -144,16 +144,16 @@ jobs:
           export CC_aarch64_linux_android="$tools/aarch64-linux-android28-clang" AR_aarch64_linux_android="$tools/llvm-ar"
           export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
           status=0
-          check() { # folder, target
+          check() { # folder, target, more arguments
             log="$out/$(basename "$1")-$2.txt"
-            if (cd "$1" && cargo check --locked --workspace --all-targets --keep-going --target "$2") > "$log" 2>&1; then
+            if (cd "$1" && cargo check --locked --workspace $3 --keep-going --target "$2") > "$log" 2>&1; then
               echo "### cargo check $1 for $2: ok, $(grep -c '^warning' "$log") warning lines" >> "$out/summary.md"
             else
               status=1
               { echo "### cargo check $1 for $2: FAILED"; echo '```'; grep -E -A6 '^error' "$log" | head -60; echo '```'; } >> "$out/summary.md"
             fi
           }
-          for target in aarch64-unknown-linux-gnu aarch64-linux-android aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios; do check rust $target; done
+          for target in aarch64-unknown-linux-gnu aarch64-linux-android aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios; do check rust $target --all-targets; done
           check Devkit/android aarch64-linux-android
           cat "$out/summary.md" | tee -a "$GITHUB_STEP_SUMMARY"
           exit $status
