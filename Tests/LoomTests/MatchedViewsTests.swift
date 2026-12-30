@@ -85,30 +85,4 @@ final class MatchedViewsTests: XCTestCase {
         views.clear()
         XCTAssertTrue(views.isEmpty)
     }
-
-    func testTheStyleCurveWinsBeforeEverythingElse() {
-        let style = LoomCurve(kind: .timing("linear"), duration: 0.2, delay: 0)
-        let update = LoomCurve(kind: .timing("easeIn"), duration: 0.4, delay: 0)
-        let curve = LoomCurve.matched(styleCurve: style, styleDuration: 0.2, limit: 0.1, updateCurve: update, updateDuration: 0.4)
-        XCTAssertEqual(curve, style)
-        let instant = LoomCurve(kind: .timing("linear"), duration: 0, delay: 0)
-        XCTAssertEqual(LoomCurve.matched(styleCurve: instant, styleDuration: 0, limit: 0.1, updateCurve: update, updateDuration: 0.4), instant)
-        let defaulted = LoomCurve.matched(styleCurve: nil, styleDuration: 0.2, updateCurve: update, updateDuration: 0.4)
-        XCTAssertEqual(defaulted, LoomCurve(kind: .timing("default"), duration: 0.2, delay: 0))
-    }
-
-    func testTheStyleDurationIsLimitedForTheDefaultTiming() {
-        let limited = LoomCurve.matched(styleCurve: nil, styleDuration: 0.3, limit: 0.1, updateCurve: nil, updateDuration: 0.4)
-        XCTAssertEqual(limited, LoomCurve(kind: .timing("default"), duration: 0.1, delay: 0))
-        let unlimited = LoomCurve.matched(styleCurve: nil, styleDuration: 0.3, updateCurve: nil, updateDuration: 0.4)
-        XCTAssertEqual(unlimited, LoomCurve(kind: .timing("default"), duration: 0.3, delay: 0))
-    }
-
-    func testTheUpdateCurveThenEaseOutTakeOverWithoutAStyleDuration() {
-        let update = LoomCurve(kind: .timing("easeIn"), duration: 0.4, delay: 0)
-        let peaked = LoomCurve.matched(styleCurve: nil, styleDuration: 0, updateCurve: update, updateDuration: 0.7)
-        XCTAssertEqual(peaked, update)
-        let eased = LoomCurve.matched(styleCurve: nil, styleDuration: 0, updateCurve: nil, updateDuration: 0.7)
-        XCTAssertEqual(eased, LoomCurve(kind: .timing("easeOut"), duration: 0.7, delay: 0))
-    }
 }

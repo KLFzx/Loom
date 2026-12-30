@@ -41,15 +41,22 @@ fn testAMoveWithoutAStepHasNoTrack() {
 fn place(i: f64) -> MatchedPlace {
     MatchedPlace { frame: Rect::new(i, i, i, i), corner: i, retiring: Some(i as u64) }
 }
+fn framed(frame: Rect) -> MatchedPlace {
+    MatchedPlace { frame, corner: 0., retiring: None }
+}
+const OBLONG: Rect = Rect::new(1., 2., 3., 4.);
 #[test]
 fn testALeftViewPairsOnceWithItsID() {
-    let mut v = MatchedViews::default();
-    v.begin(false);
-    v.note("m", 7, place(1.));
-    v.begin(false);
-    assert_eq!(v.take("m", |_| false), Some(place(1.)));
-    assert!(v.is_taken(7));
-    assert_eq!(v.take("m", |_| false), None);
+    for old in [place(1.), framed(OBLONG)] {
+        let mut v = MatchedViews::default();
+        v.begin(false);
+        v.note("m", 7, old);
+        v.begin(false);
+        assert!(!v.is_empty());
+        assert_eq!(v.take("m", |_| false), Some(old));
+        assert!(v.is_taken(7));
+        assert_eq!(v.take("m", |_| false), None);
+    }
 }
 #[test]
 fn canonically_equivalent_matched_ids_share_one_source() {
@@ -65,15 +72,19 @@ fn canonically_equivalent_matched_ids_share_one_source() {
 }
 #[test]
 fn testAnAttachedViewIsNotALeftSource() {
-    let mut v = MatchedViews::default();
-    v.note("m", 7, place(1.));
-    v.begin(false);
-    assert_eq!(v.take("m", |_| true), None);
-    assert!(!v.is_taken(7));
+    for attached in [place(1.), framed(OBLONG)] {
+        let mut v = MatchedViews::default();
+        v.begin(false);
+        v.note("m", 7, attached);
+        v.begin(false);
+        assert_eq!(v.take("m", |_| true), None);
+        assert!(!v.is_taken(7));
+    }
 }
 #[test]
 fn testOnlyTheLastViewWithTheSameIDIsTaken() {
     let mut v = MatchedViews::default();
+    v.begin(false);
     v.note("m", 1, place(1.));
     v.note("m", 2, place(2.));
     v.begin(false);
@@ -83,16 +94,20 @@ fn testOnlyTheLastViewWithTheSameIDIsTaken() {
 }
 #[test]
 fn testAnEmptyIDIsNeverTakenAndLeavingKeepsTakenViews() {
-    let mut v = MatchedViews::default();
-    v.note("", 1, place(1.));
-    v.note("m", 2, place(2.));
-    v.begin(false);
-    assert_eq!(v.take("", |_| false), None);
-    assert_eq!(v.take("m", |_| false), Some(place(2.)));
-    v.begin(true);
-    assert!(v.is_taken(2));
-    v.begin(false);
-    assert!(!v.is_taken(2));
+    for (unnamed, old) in [(place(1.), place(2.)), (framed(Rect::ZERO), framed(OBLONG))] {
+        let mut v = MatchedViews::default();
+        v.begin(false);
+        v.note("", 1, unnamed);
+        v.note("m", 2, old);
+        v.begin(false);
+        assert_eq!(v.take("", |_| false), None);
+        assert_eq!(v.take("m", |_| false), Some(old));
+        assert!(v.is_taken(2));
+        v.begin(true);
+        assert!(v.is_taken(2));
+        v.begin(false);
+        assert!(!v.is_taken(2));
+    }
 }
 #[test]
 fn testCollectedLeftViewsSkipEmptyIDsAndClear() {
@@ -102,6 +117,7 @@ fn testCollectedLeftViewsSkipEmptyIDsAndClear() {
     v.add_left("m", 2, place(2.));
     assert!(!v.is_empty());
     assert_eq!(v.take("m", |_| false), Some(place(2.)));
+    assert!(v.take("m", |_| false).is_none());
     assert_eq!(v.take("", |_| false), None);
     assert!(v.take("m", |_| false).is_none());
     v.clear();
