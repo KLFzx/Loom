@@ -1,0 +1,68 @@
+name: One implementation ratchet
+
+# Runs one test class before and after a change. Never part of a contribution.
+on:
+  push:
+    branches: [ci-one-implementation]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: root package, Linux, ${{ matrix.at.n }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        at: [{ n: before, rev: c20c84806faa19e06e433b9f1218961849697f49 }, { n: after, rev: b9299846861ef5015fee7590bf45f464855c887f }]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { ref: '${{ matrix.at.rev }}', persist-credentials: false }
+      - run: |
+          git log -1 --format='%H %s'
+          sudo apt-get update -q && sudo apt-get install -yq ffmpeg libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with: { swift-version: '6.4.4' }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && bash Scripts/build-rust.sh
+      - run: |
+          for try in 1 2 3 4; do swift build --build-tests > build.txt 2>&1 && break; echo "build $try failed"; grep -E 'error|bundle failed' build.txt | cut -c1-300 | head -20; [ $try = 4 ] && { tail -30 build.txt; exit 1; }; done
+          set +e
+          swift test --skip-build --filter 'LoomTests\.OneImplementationRatchetTests/' > tests.txt 2>&1
+          echo "exit $?"
+          grep -E "Test Case|error:|Executed" tests.txt | cut -c1-250
+
+  windows:
+    name: test file alone, Windows, ${{ matrix.at.n }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        at: [{ n: before, rev: c20c84806faa19e06e433b9f1218961849697f49 }, { n: after, rev: b9299846861ef5015fee7590bf45f464855c887f }]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { ref: '${{ matrix.at.rev }}', persist-credentials: false }
+      - uses: compnerd/gha-setup-swift@main
+        with: { swift-version: swift-6.2.3-release, swift-build: 6.2.3-RELEASE }
+      - run: |
+          git log -1 --format='%H %s'
+          # A package with only this test file: the root package would need the Rust bridge.
+          mkdir -p Alone/Tests/LoomTests Alone/Tests/Fixtures Alone/Devkit/desktop/Sources Alone/Sources/LoomUI
+          cp Tests/LoomTests/OneImplementationRatchetTests.swift Alone/Tests/LoomTests/
+          cp Tests/Fixtures/one-implementation.json Alone/Tests/Fixtures/
+          cp -r Devkit/desktop/Sources/LoomDesktop Alone/Devkit/desktop/Sources/
+          cp -r Sources/LoomUI/Renderer Alone/Sources/LoomUI/
+          printf '// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: "Alone", targets: [.testTarget(name: "LoomTests")])\n' > Alone/Package.swift
+          cd Alone
+          set +e
+          swift test --filter 'OneImplementationRatchetTests' > tests.txt 2>&1
+          echo "exit $?"
+          grep -E "Test Case|error:|Executed" tests.txt | cut -c1-250 || tail -30 tests.txt
