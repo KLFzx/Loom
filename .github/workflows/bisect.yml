@@ -1,4 +1,4 @@
-name: Bisect tests
+name: Bisect field tests
 
 # Scout run: a sample of failing test classes on older upstream commits. Never part of a contribution.
 on:
@@ -20,8 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [desktop, root]
-        at: [{ n: 0, rev: c3f27768b1b8f38cce64a450d9021a5c3cc19d33 }, { n: 20, rev: 90eea519afdfa4079a80b052de04182aec56cabc }, { n: 45, rev: f4efb1d7808eab1f35c8b1cbd9ea3914e802d4b3 }, { n: 80, rev: 4d9ec982be207f81f08a0f0cc4adca6e35708053 }, { n: 162, rev: e4747827d841aef4d89b2a06ed749d7ffc485dac }, { n: 426, rev: d96a7078e4d241cd84d4ef182152448ca9bb9140 }, { n: 900, rev: 59c4e22b4ab3fbb4e657da54d22ef85983db4569 }]
+        part: [desktop]
+        at: [{ n: 10, rev: 620fd847697badf53d542c32c56a9cf92f04f639 }, { n: 20, rev: 976e0216a7d6380ea40c810ace94d0a7d277014f }, { n: 30, rev: 25938b6860a15b1c77fdc98bf3fa6f6dde6313a0 }, { n: 40, rev: 95a82fdd2988ed37d592100f273449cbfcd76ecd }, { n: 50, rev: 5dd85e88da794a57df5c19df962997b64c054a1d }, { n: 60, rev: fa89647460769e49caef8292b3b3a551d8dcec0a }, { n: 70, rev: d2c0213fcaba54a2321890fa6e80faf4f8481ac0 }, { n: 61, rev: 9a68bdba3ea4b0617ba6d82da290f39f9ce142f9 }, { n: 62, rev: 965077eb19f5c1df96010e6ab99120c7385f04d3 }, { n: head, rev: 412cc7b16212dcaf9bedda6c55d5b30971036b0f }]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { ref: '${{ matrix.at.rev }}', persist-credentials: false }
@@ -44,7 +44,7 @@ jobs:
           [ ${{ matrix.part }} = root ] && rm -f Tests/LoomUIPortableTests/InlineEmojiPlaybackTests.swift  # does not compile at some of these commits
           if [ ${{ matrix.part }} = desktop ]; then
               cd Devkit/desktop
-              set -- 'LoomDesktopTests\.(FieldTests|FieldSpellingTests|FieldAffixTests|TextDragTests|TextMorphTests|QuoteTests|PinnedHeaderTests|IconSetTests|RustHostedSpoilersTests|ThumbLensTests|QuietPointerTests|ReorderTests)/'
+              set -- 'LoomDesktopTests\.(FieldSpellingTests|FieldAffixTests)/'
           else
               set -- 'LoomUIPortableTests\.(LazyRowWindowTests|PortableFollowMotionTests|TextBackendTests|PortableViewPictureTests|NativeControlFactoryTests|PortableMinimalRevealTests)/|LoomTests\.(ProfilerTests|StringBuiltinTests|CRLFSplitTests|ExpressionLanguageTests|LayoutSessionTests|LayoutOptimizationTests|OneImplementationRatchetTests|UnsafeInventoryTests|CallMemoryTests)/|LoomLanguageServerTests\.'
           fi
