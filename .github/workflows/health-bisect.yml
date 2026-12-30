@@ -11,33 +11,41 @@ defaults:
   run:
     shell: bash
 
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
 jobs:
-  at:
-    name: ${{ matrix.at }}
+  rust:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix:
-        at: [c4bccc1ba9d550d56795703d379b447f7080a085, 357522744db52e45c1a50daeaa60f91e248a1a31, 4d030e5bce27ff137bbb41b0ca1b820b13796c24, 935ebe2199f1dfaf9da868a8b491374d46562bf4, d62443f7798810de6e18c6cc257d88e460070392, b0a0b95c0821ff091642ee0cea066d0a868b7b48, 59c4e22b4ab3fbb4e657da54d22ef85983db4569, c5bac0cfc2309718edd8efd3188b8ea10b0922ab]
+        include:
+          - { name: element_drawing, args: "-p loom-runtime --test element_drawing", test: inserted_element_moves_in_the_scene_and_the_retained_display, good: "64af5a21c0c114c7f5d310e6c6d8fef3383d016d" }
+          - { name: scene_keys, args: "-p loom-bridge --lib", test: every_system_leaves_the_keys_to_the_app_while_no_scene_is_on_screen, good: "f7b31cf2c87b389c805debe7920b05587bb99702" }
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with: { repository: TelegramMessenger/Loom, ref: "${{ matrix.at }}", persist-credentials: false }
       - run: |
-          git log -1 --format='AT %H %cI %s'
-          sudo apt-get update -q && sudo apt-get install -yq ffmpeg libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
-          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
-      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
-        with: { swift-version: "6.4.4" }
-      - run: rustup toolchain install stable --profile minimal && rustup default stable && bash Scripts/build-rust.sh
-      - run: |
-          for try in 1 2 3; do swift build --build-tests > build.txt 2>&1 && break; grep -E 'error|bundle failed' build.txt | cut -c1-300 | head -20; [ $try = 3 ] && exit 1; grep -q 'bundle failed' build.txt || exit 1; done
-          : > tests.txt
-          for classes in 'CRLFSplit|CallMemory|ExpressionLanguage|ImageNameLayout|LanguageServerProgram|LayoutOptimization|LayoutSession|LayoutWorkCount|ListDiffFuzz|StringBuiltin|Profiler' 'GlassGroupJoining|LazyRowWindow|NativeControlFactory|PopoverPlacement|PortableFollowMotion|PortableLayerOwners|PortableLayer|PortableListMembers|PortableLoomView' 'PortableMinimalReveal|PortableModalPopoverMorph|PortablePresentationHost|PortableRowMotion|PortableSlotMotion|PortableViewPicture|ShakeWhole|TextBackend' 'PortableMenu'; do
-            timeout 900 swift test --skip-build --filter "\.($classes)Tests/" >> tests.txt 2>&1 || echo "PART exit $?"
-          done
-          grep -oE "^Test Case '[^']+' (passed|failed)" tests.txt | sed -E "s/^Test Case '([^']+)' (.*)/\2 \1/" > names
-          echo "COUNT passed $(grep -c '^passed' names) failed $(grep -c '^failed' names)"
-          sed -n 's/^failed /FAIL /p' names
-          sed -n 's/^passed /PASS /p' names
+          sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config > /dev/null
+          rustup toolchain install stable --profile minimal && rustup default stable
+          git clone --quiet --filter=blob:none https://github.com/TelegramMessenger/Loom.git loom
+          cd loom
+          cat > ../check.sh <<'CHECK'
+          cd rust
+          log=$RUNNER_TEMP/test.log
+          cargo test --locked $ARGS -- $TEST > $log 2>&1; code=$?
+          git checkout -q -- . 2>/dev/null
+          grep -qE "test .*$TEST .*\.\.\. " $log || { echo "cannot tell: $(grep -m3 '^error' $log)"; exit 125; }
+          [ $code = 0 ] && exit 0 || exit 1
+          CHECK
+          export ARGS="${{ matrix.args }}" TEST="${{ matrix.test }}"
+          for at in ${{ matrix.good }} 5f8746a3903bcc54a672a4a6129ca6507a978919; do git checkout -q $at; code=0; bash ../check.sh || code=$?; echo "AT $at exit $code"; [ $at = 5f8746a3903bcc54a672a4a6129ca6507a978919 ] || first=$code; done
+          if [ $first != 0 ]; then echo "RESULT fails already where the test last changed (${{ matrix.good }})"; git log -1 --format='%h %ci %an %s' ${{ matrix.good }}; exit 1; fi
+          git bisect start --first-parent 5f8746a3903bcc54a672a4a6129ca6507a978919 ${{ matrix.good }}
+          git bisect run bash ../check.sh | tee bisect.txt || true
+          echo "RESULT"; git bisect log | grep -E 'first bad|bad:|skip' | tail -5
+          git log -1 --format='%H%n%an %ci%n%B' refs/bisect/bad
+          git show --stat --format= refs/bisect/bad | tail -30
