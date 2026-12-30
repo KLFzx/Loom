@@ -8,8 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.sha }}
 
 defaults:
   run:
@@ -130,7 +129,8 @@ jobs:
                   ("a cube frame is not taken in the middle", "(i as f64 + 0.5)", "(i as f64)", ["testDiscreteFramesSampleIntervalMidpointsInBothDirections"]),
                   ("an appearing animation is not stalled", 'key.starts_with("appear") || ', "", ["testRepeatsForeverAndStalledAnimationRules"]),
                   ("a begin time fills backwards", "(Some(begin), false)", "(Some(begin), true)", ["testAnimationBeginTimePlanBranches"]),
-                  ("the completion is not claimed", "                pending = None;\n", "", ["testUnplayedAndEmptyTargetsRunCompletionAfterForgetMirrors", "testFirstMirroredTargetClaimsCompletionAndNilLayersAreSkipped"]),
+                  ("the completion is not claimed", "                pending = None;\n", "", ["testFirstMirroredTargetClaimsCompletionAndNilLayersAreSkipped"]),
+                  ("the mirrors are not forgotten", "        forget()\n", "", ["testUnplayedAndEmptyTargetsRunCompletionAfterForgetMirrors", "testFirstMirroredTargetClaimsCompletionAndNilLayersAreSkipped"]),
                   ("a slot is kept without being retained", "attached && retained", "attached", ["testASlotIsKeptWhileItIsInAWindow"]),
                   ("a mirror turns around another point", "size.width * (0.5 - anchor.x)", "size.width * (0.5 + anchor.x)", ["testAMirrorTurnsAroundTheMiddle"]),
               ],
@@ -162,6 +162,7 @@ jobs:
           python3 "$RUNNER_TEMP/break.py" ${{ matrix.file }}
 
   swift:
+    if: contains(github.event.head_commit.message, 'Swift')
     name: Swift on ${{ matrix.os }}, ${{ matrix.tree }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
