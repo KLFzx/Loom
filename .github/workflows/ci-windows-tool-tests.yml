@@ -1,0 +1,199 @@
+name: Windows tool tests
+
+on:
+  push:
+    branches: [ci-windows-tool-tests]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: 537e068e70cd95efd4447fa1bd9fedec1e26929f
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  zones:
+    name: Both tests in several time zones, ${{ matrix.tree }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [before, after]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
+      - if: matrix.tree == 'before'
+        run: git checkout "$BASE" -- rust
+      - name: The runner's own setting
+        run: MSYS2_ARG_CONV_EXCL='*' reg query 'HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation'; tzutil.exe //g
+      - working-directory: rust
+        run: |
+          cargo test --locked -p loom-tools --test completion --no-fail-fast -- module_imported_types > out.txt 2>&1 || true
+          grep -E "^error|^test |panicked|left:|right:|^import" -A3 out.txt | cut -c1-400
+          cargo test --locked -p loom-tools --test formats --no-run
+          for zone in same "UTC" "W. Europe Standard Time" "India Standard Time" "Nepal Standard Time" "AUS Eastern Standard Time" "AUS Eastern Standard Time_dstoff" "Pacific Standard Time"; do
+            [[ "$zone" == same ]] || MSYS2_ARG_CONV_EXCL='*' tzutil.exe /s "$zone"
+            echo "=== $zone, set: $(tzutil.exe //g)"
+            MSYS2_ARG_CONV_EXCL='*' reg query 'HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' | grep -E ' (Active.*Bias|Bias) ' || true
+            powershell -NoProfile -Command "[DateTimeOffset]::Now.ToString('o')"
+            cargo test --locked -p loom-tools --test formats -- a_page_shows > out.txt 2>&1 || true
+            grep -E "^error|^test |panicked|left:|right:" -A2 out.txt | cut -c1-400
+          done
+
+  wrong:
+    name: Both tests against a wrong product
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
+      - run: |
+          cat > "$RUNNER_TEMP/wrong.py" <<'E'
+          import sys
+          zones = 'rust/tools/src/runner/locale/zones.rs'
+          navigation = 'rust/tools/src/lsp/navigation.rs'
+          completion = 'rust/tools/src/lsp/completion.rs'
+          path, old, new = {
+              'hour-shifted': (zones, '    use std::{os::windows::process::CommandExt, process::Command};\n', '    use std::{os::windows::process::CommandExt, process::Command};\n    if env::var_os("NEVER_SET").is_none() { return Some(Zone::Fixed(3_600)); }\n'),
+              'no-summer-time': (zones, 'set_in_windows(std::str::from_utf8(&answer.stdout).ok()?.trim(), |name| {', 'set_in_windows(&format!("{}_dstoff", std::str::from_utf8(&answer.stdout).ok()?.trim()), |name| {'),
+              'address-misread': (navigation, '    Some(resolved(Path::new(path)))\n', '    Some(resolved(&Path::new(path).with_file_name("elsewhere").join("screen.loom")))\n'),
+              'files-not-resolved': (completion, '        let resolver = if self.has_modules {\n            Some(self.resolver)\n', '        let resolver = if self.has_modules {\n            None\n'),
+              'before-7360': (completion, '        let host_only = |path: &str, from: Option<&str>| {\n', '        if !self.source.contains("type") && !self.source.contains("enum") { return None; }\n        let host_only = |path: &str, from: Option<&str>| {\n'),
+          }[sys.argv[1]]
+          text = open(path, encoding='utf-8', newline='').read()
+          assert text.count(old) == 1, (path, text.count(old))
+          open(path, 'w', encoding='utf-8', newline='').write(text.replace(old, new))
+          E
+          bad=0
+          try() { # name, zone, expected result of the page test, of the completion test
+            echo "=== $1 in $2"
+            git checkout -q HEAD -- rust
+            [[ "$1" == right ]] || python "$RUNNER_TEMP/wrong.py" "$1"
+            git diff --stat
+            MSYS2_ARG_CONV_EXCL='*' tzutil.exe /s "$2"
+            (cd rust && cargo test --locked --no-fail-fast -p loom-tools --test formats --test completion -- a_page_shows module_imported_types) > out.txt 2>&1 || true
+            grep -E "^error|^test |panicked|left:|right:" -A3 out.txt | cut -c1-400
+            grep -qE "a_page_shows_the_time_of_the_computer \.\.\. $3" out.txt || { bad=1; echo "UNEXPECTED page"; }
+            grep -qE "module_imported_types.* \.\.\. $4" out.txt || { bad=1; echo "UNEXPECTED completion"; }
+          }
+          sydney="AUS Eastern Standard Time"
+          try right UTC ok ok
+          try right "$sydney" ok ok
+          try hour-shifted UTC FAILED ok
+          try no-summer-time "$sydney" FAILED ok
+          try address-misread UTC ok FAILED
+          try files-not-resolved UTC ok FAILED
+          try before-7360 UTC ok FAILED
+          exit $bad
+
+  whole:
+    name: ${{ matrix.crate }} on ${{ matrix.os }}, ${{ matrix.tree }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        crate: [loom-tools]
+        tree: [before, after]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
+      - if: matrix.tree == 'before'
+        run: git checkout "$BASE" -- rust
+      - working-directory: rust
+        run: |
+          status=0
+          RUST_MIN_STACK=67108864 cargo test --locked --no-fail-fast -p ${{ matrix.crate }} > out.txt 2>&1 || status=$?
+          grep -A12 -iE "overflow|panicked|SIG|0xc0|process didn't exit|^error" out.txt | cut -c1-300 | tail -60 || true
+          awk '/^test result/{p+=$4;f+=$6} END{print "TOTAL " p" passed, "f" failed"}' out.txt
+          echo "exit $status"
+          grep -E "^test .* \.\.\. " out.txt | tr -d '\r' | sed -E 's/ \.\.\. ok.*/ ok/; s/ \.\.\. FAILED.*/ FAILED/; s/ \.\.\. ignored.*/ ignored/' | sort > names.txt
+          grep FAILED names.txt || true
+          test "$(grep -c ' ok$' names.txt)" -gt 100
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.crate }}-${{ matrix.os }}-${{ matrix.tree }}
+          path: rust/names.txt
+
+  compare:
+    name: Before against after
+    needs: whole
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: |
+          bad=0
+          for before in *-before; do
+            after=${before%-before}-after
+            echo "== ${before%-before}: $(grep -c ' ok$' $before/names.txt) -> $(grep -c ' ok$' $after/names.txt) ok, $(grep -c FAILED $before/names.txt || true) -> $(grep -c FAILED $after/names.txt || true) failed"
+            grep FAILED $after/names.txt || true
+            diff $before/names.txt $after/names.txt | tee changes.txt || true
+            grep '^<' changes.txt | grep -qv ' FAILED$' && bad=1
+            grep '^>' changes.txt | grep -qv ' ok$' && bad=1
+          done
+          exit $bad
+
+  checks:
+    name: Format, bridges, unsafe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal -c rustfmt && rustup default stable
+      - name: Format
+        run: |
+          for file in $(git diff --name-only "$BASE" HEAD -- '*.rs'); do
+            here=$(dirname $file); cp $file $here/zz_after.rs; git show "$BASE:$file" > $here/zz_before.rs
+            count() { rustfmt --edition 2024 --config skip_children=true --check $here/zz_$1.rs 2>/dev/null | grep -c '^Diff in' || true; }
+            before=$(count before); after=$(count after); rm $here/zz_*.rs
+            echo "$file: $before places before, $after after"; (( after <= before ))
+          done
+      - run: git diff --check "$BASE" HEAD -- Sources Tests rust && scripts/unsafe-diff.sh "$BASE" HEAD
+      - run: python3 -B tools/lint-bridges --ci && python3 -B tools/test_lint_bridges.py
+      - run: git diff --stat "$BASE" HEAD -- Sources Tests rust
+
+  clippy:
+    name: Clippy, ${{ matrix.tree }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [before, after]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+      - if: matrix.tree == 'before'
+        run: git checkout "$BASE" -- rust
+      - working-directory: rust
+        run: |
+          cargo clippy --locked -p loom-tools --all-targets --message-format short -- --cap-lints warn > raw.txt 2>&1 || { tail -40 raw.txt; exit 1; }
+          grep -E '^tools.*(warning|error)' raw.txt | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort | uniq -c > names.txt || true
+          wc -l names.txt; tail -3 raw.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: "clippy-${{ matrix.tree }}", path: rust/names.txt }
+
+  clippy-compare:
+    name: Clippy reports nothing new
+    needs: clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: wc -l clippy-*/names.txt && diff clippy-before/names.txt clippy-after/names.txt
