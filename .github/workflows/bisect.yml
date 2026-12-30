@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         part: [desktop]
-        at: [{ n: 10, rev: 620fd847697badf53d542c32c56a9cf92f04f639 }, { n: 20, rev: 976e0216a7d6380ea40c810ace94d0a7d277014f }, { n: 30, rev: 25938b6860a15b1c77fdc98bf3fa6f6dde6313a0 }, { n: 40, rev: 95a82fdd2988ed37d592100f273449cbfcd76ecd }, { n: 50, rev: 5dd85e88da794a57df5c19df962997b64c054a1d }, { n: 60, rev: fa89647460769e49caef8292b3b3a551d8dcec0a }, { n: 70, rev: d2c0213fcaba54a2321890fa6e80faf4f8481ac0 }, { n: 61, rev: 9a68bdba3ea4b0617ba6d82da290f39f9ce142f9 }, { n: 62, rev: 965077eb19f5c1df96010e6ab99120c7385f04d3 }, { n: head, rev: 412cc7b16212dcaf9bedda6c55d5b30971036b0f }]
+        at: [{ n: pr7317, rev: 379bc5fafe03fa7610a00ced6f314e492f58da3b }, { n: pr7317parent, rev: 32afa3a35a6842bf0263478f6a33f0ba10a26baa }]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { ref: '${{ matrix.at.rev }}', persist-credentials: false }
