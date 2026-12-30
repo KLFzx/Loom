@@ -1,0 +1,70 @@
+name: Hosting page size
+
+on:
+  push:
+    branches: [ci-hosting-size]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: 49896fb86c6736b157e054faefdb56fd8725d566
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  whole:
+    name: loom-tools on ${{ matrix.os }}, ${{ matrix.tree }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        tree: [before, after]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
+      - if: matrix.tree == 'before'
+        run: git checkout "$BASE" -- rust Sources
+      - run: wc -c Sources/LoomCompiler/Docs/hosting.md
+      - working-directory: rust
+        run: |
+          status=0
+          RUST_MIN_STACK=67108864 cargo test --locked --no-fail-fast -p loom-tools > out.txt 2>&1 || status=$?
+          grep -A6 -iE "overflow|panicked|SIG|0xc0|process didn't exit|^error" out.txt | cut -c1-300 | tail -60 || true
+          awk '/^test result/{p+=$4;f+=$6;i+=$8} END{print "TOTAL " p" passed, "f" failed, "i" ignored"}' out.txt
+          echo "exit $status"
+          grep -E "^test .* \.\.\. " out.txt | tr -d '\r' | sed -E 's/ \.\.\. ok.*/ ok/; s/ \.\.\. FAILED.*/ FAILED/; s/ \.\.\. ignored.*/ ignored/' | sort > names.txt
+          grep -E "FAILED|pages_stay_within" names.txt || true
+          test "$(grep -c ' ok$' names.txt)" -gt 100
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loom-tools-${{ matrix.os }}-${{ matrix.tree }}
+          path: rust/names.txt
+
+  compare:
+    name: Before against after
+    needs: whole
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: |
+          bad=0
+          for before in *-before; do
+            after=${before%-before}-after
+            echo "== ${before%-before}: $(grep -c ' ok$' $before/names.txt) -> $(grep -c ' ok$' $after/names.txt) ok, $(grep -c FAILED $before/names.txt || true) -> $(grep -c FAILED $after/names.txt || true) failed"
+            grep FAILED $after/names.txt || true
+            diff $before/names.txt $after/names.txt | tee changes.txt || true
+            grep '^<' changes.txt | grep -qv ' FAILED$' && bad=1
+            grep '^>' changes.txt | grep -qv ' ok$' && bad=1
+          done
+          exit $bad
