@@ -1,0 +1,92 @@
+name: Prelude signature
+
+on:
+  push:
+    branches: [ci-prelude-signature]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: ff1657537d8c0dd4cbdce44969a38bf78dae05e6
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  whole:
+    name: loom-tools on ${{ matrix.os }}, ${{ matrix.tree }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        tree: [before, after]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable && rustc -Vv
+      # Before: the sources of rust with the new tests.
+      - if: matrix.tree == 'before'
+        run: git checkout "$BASE" -- rust/tools/src
+      - run: git diff --stat "$BASE" -- rust
+      - working-directory: rust
+        run: |
+          status=0
+          RUST_MIN_STACK=67108864 cargo test --locked --no-fail-fast -p loom-tools > out.txt 2>&1 || status=$?
+          grep -A10 "^---- " out.txt | cut -c1-500 | head -150 || true
+          grep -E "^error" out.txt | head -10 || true
+          awk '/^test result/{p+=$4;f+=$6;i+=$8} END{print "TOTAL " p" passed, "f" failed, "i" ignored"}' out.txt
+          echo "exit $status"
+          grep -E "^test .* \.\.\. " out.txt | tr -d '\r' | sed -E 's/ \.\.\. ok.*/ ok/; s/ \.\.\. FAILED.*/ FAILED/; s/ \.\.\. ignored.*/ ignored/' | sort > names.txt
+          grep -E "FAILED|signature" names.txt || true
+          test "$(grep -c ' ok$' names.txt)" -gt 100
+      - if: runner.os == 'Linux'
+        working-directory: rust
+        run: |
+          status=0
+          cargo clippy --locked --keep-going -p loom-tools --all-targets --no-deps --message-format=short > clippy.txt 2>&1 || status=$?
+          grep -E "^[^ ]+:[0-9]+:[0-9]+: (warning|error)" clippy.txt | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > lints.txt
+          echo "clippy exit $status, $(wc -l < lints.txt) distinct, $(grep -c ': error' lints.txt) errors"
+          grep ': error' lints.txt || true
+          status=0
+          cargo fmt -p loom-tools --check > fmt.txt 2>&1 || status=$?
+          echo "fmt exit $status, $(grep -c '^Diff in' fmt.txt) places"
+          for file in src/arguments.rs src/profile.rs src/export.rs src/runner/contracts.rs src/runner/mod.rs src/lsp/server.rs src/driver/prelude.rs tests/prelude_signature.rs tests/drive.rs tests/language_server.rs; do
+            echo "$file: $(grep -c "^Diff in .*tools/$file:" fmt.txt) places"
+          done
+          cp fmt.txt lints.txt ..
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lints-${{ matrix.tree }}
+          path: |
+            fmt.txt
+            lints.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loom-tools-${{ matrix.os }}-${{ matrix.tree }}
+          path: rust/names.txt
+
+  compare:
+    name: Before against after
+    needs: whole
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: |
+          echo "-- lints only after"; comm -13 lints-before/lints.txt lints-after/lints.txt
+          echo "-- lints only before"; comm -23 lints-before/lints.txt lints-after/lints.txt
+          for before in loom-tools-*-before; do
+            after=${before%-before}-after
+            echo "== ${before%-before}: $(grep -c ' ok$' $before/names.txt) -> $(grep -c ' ok$' $after/names.txt) ok, $(grep -c FAILED $before/names.txt || true) -> $(grep -c FAILED $after/names.txt || true) failed"
+            diff $before/names.txt $after/names.txt || true
+          done
