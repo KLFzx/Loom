@@ -2940,6 +2940,99 @@ pub(super) mod tests {
         assert!(crate::free(id));
     }
 
+    fn shown_edit(id: u64) -> (String, usize) {
+        crate::with_page_snapshot(id, |s| {
+            let edit = &(0..s.session.instances().len())
+                .find_map(|i| s.layout.active_field(i as u32))
+                .unwrap()
+                .edit;
+            (edit.text().to_owned(), edit.caret())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn only_more_characters_than_the_limit_are_too_many() {
+        let id = open(r#"VStack { TextField("PIN").limit(4); TextField("Name") }"#);
+        let kinds = crate::with_page_snapshot(id, |s| {
+            s.session
+                .instances()
+                .iter()
+                .map(|node| node.kind)
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+        assert_eq!((kinds.len(), kinds[1]), (3, kinds[2]));
+        let long = "a".repeat(1000);
+        for (field, typed, kept) in [
+            (0, "", ""),
+            (0, "1234", "1234"),
+            (0, "12345", "1234"),
+            (1, &*long, &*long),
+        ] {
+            type_field(id, Typed::Focus(Some(field), None));
+            let end = shown_edit(id).1;
+            type_field(id, Typed::Select([0, end]));
+            type_field(id, Typed::Text(typed));
+            assert_eq!(shown_edit(id), (kept.to_owned(), kept.len()));
+        }
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn typing_past_the_limit_cuts_what_was_typed_and_keeps_the_text_after_the_caret() {
+        for (limit, own, at, typed, kept, caret) in [
+            (4, "", 0, "123456", "1234", 4),
+            (4, "234", 0, "19", "1234", 1),
+            (4, "234", 0, "1ab", "1234", 1),
+            (4, "234567", 0, "1", "234567", 0),
+            (2, "", 0, "ab👩‍👩‍👧", "ab", 2),
+            (3, "yz", 0, "👍🏽x", "👍🏽yz", 4),
+            (3, "", 0, "👩‍👩‍👧👍🏽e\u{301}", "👩‍👩‍👧👍🏽e\u{301}", 14),
+            (3, "abcdef", 6, "g", "abcdef", 6),
+            (3, "ab", 2, "cd", "abc", 3),
+        ] {
+            let id = open(&format!(
+                "state own = \"{own}\"\nTextField(\"PIN\", text: $own).limit({limit})"
+            ));
+            type_field(id, Typed::Focus(Some(0), None));
+            type_field(id, Typed::Select([at, at]));
+            type_field(id, Typed::Text(typed));
+            assert_eq!(shown_edit(id), (kept.to_owned(), caret), "{typed} in {own}");
+            assert!(crate::free(id));
+        }
+        let id = open("state own = \"abcdef\"\nTextField(\"PIN\", text: $own).limit(3)");
+        type_field(id, Typed::Focus(Some(0), None));
+        type_field(
+            id,
+            Typed::Replace {
+                range: [5, 6],
+                text: "",
+                marked: None,
+            },
+        );
+        assert_eq!(shown_edit(id), ("abcde".into(), 5));
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn nothing_is_cut_while_an_input_method_composes() {
+        let id = open(r#"TextField("PIN").limit(4)"#);
+        type_field(id, Typed::Focus(Some(0), None));
+        type_field(
+            id,
+            Typed::Marked {
+                text: "12345",
+                start: 5,
+                end: 5,
+            },
+        );
+        assert_eq!(shown_edit(id), ("12345".into(), 5));
+        type_field(id, Typed::Unmark);
+        assert_eq!(shown_edit(id), ("1234".into(), 4));
+        assert!(crate::free(id));
+    }
+
     #[test]
     fn hosted_field_filters_typing_and_paste_before_counting() {
         let id = open(r#"state digits = ""

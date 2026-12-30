@@ -1,4 +1,3 @@
-import LoomCompiler
 @testable import LoomCore
 @testable import LoomUI
 import XCTest
@@ -14,28 +13,6 @@ final class FieldLimitTests: XCTestCase {
 
     private func typed(_ head: String, _ tail: String = "", in field: Element) -> LoomFieldLimit {
         LoomFieldLimit(head + tail, in: field, composing: false, caret: head.utf16.count)
-    }
-
-    func testOnlyMoreCharactersThanTheLimitAreTooMany() throws {
-        let runtime = LoomTestPage(document: try LoomCompiler.compile("VStack { TextField(\"PIN\").limit(4); TextField(\"Name\") }"), trust: .app)
-        var fields: [Element] = []
-        runtime.root.forEachDescendant { if $0.kind == .textField { fields.append($0) } }
-        XCTAssertEqual(fields.count, 2)
-        XCTAssertEqual(["", "1234", "12345"].map { LoomFieldLimit.isExceeded(by: $0, in: fields[0]) }, [false, false, true])
-        XCTAssertFalse(LoomFieldLimit.isExceeded(by: String(repeating: "a", count: 1000), in: fields[1]))
-        XCTAssertFalse(LoomFieldLimit.isExceeded(by: "👩‍👩‍👧👍🏽e\u{301}", in: field(3)))
-    }
-
-    func testTheLastTypedCharactersGoAndTheTextAfterTheCaretStays() {
-        XCTAssertEqual(typed("123456", in: field(4)), .cut("1234", caret: 4))
-        XCTAssertEqual(typed("19", "234", in: field(4)), .cut("1234", caret: 1))
-        XCTAssertEqual(typed("1ab", "234", in: field(4)), .cut("1234", caret: 1))
-        XCTAssertEqual(typed("1", "234567", in: field(4)), .cut("234567", caret: 0))
-    }
-
-    func testACharacterIsCutAsAWhole() {
-        XCTAssertEqual(typed("ab👩‍👩‍👧", in: field(2)), .cut("ab", caret: 2))
-        XCTAssertEqual(typed("👍🏽x", "yz", in: field(3)), .cut("👍🏽yz", caret: 4))
     }
 
     func testALongerTextOfTheDocumentStaysButDoesNotGrow() {
