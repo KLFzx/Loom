@@ -1,0 +1,190 @@
+name: Value spelling
+
+on:
+  push:
+    branches: [ci-value-spelling]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: 063dda4fc709063e6d8c02d0449d01f8388afa79
+  APP: b3f970c439f8da35fa9dce497d4bc7d7f53bfec9
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  new:
+    name: New tests on ${{ matrix.os }}, ${{ matrix.tree }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        tree: [before, after]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
+      - if: matrix.tree == 'before'
+        run: git checkout "$BASE" -- rust/compiler rust/tools/src && git diff --stat "$BASE" -- rust
+      - working-directory: rust
+        run: |
+          cargo test --locked --no-fail-fast -p loom-tools --test completion_values_migrated --test value_spelling > out.txt 2>&1 || true
+          grep -E "^error|^test |panicked|left:|right:" -A3 out.txt | cut -c1-600 | head -150
+          expected=0; [[ "${{ matrix.tree }}" == before ]] && expected=4
+          test "$(grep -cE '^test .* \.\.\. FAILED' out.txt)" -eq $expected
+          test "$(grep -cE '^test .* \.\.\. ok' out.txt)" -eq $((26 - expected))
+
+  pages:
+    name: All pages, ${{ matrix.tree }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [before, after]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { repository: TelegramMessenger/telegram-macos, ref: "${{ env.APP }}", path: app, persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - if: matrix.tree == 'before'
+        run: git checkout "$BASE" -- rust/compiler rust/tools/src
+      - run: cd rust && cargo build --locked --release -q -p loom-cli
+      - run: mv app ../app && cp .github/workflows/pages.py ../pages.py && python3 ../pages.py profile ../app ../host && ls ../host | wc -l
+      - if: matrix.tree == 'after'
+        run: python3 ../pages.py scan ../app; echo; echo LOOM; python3 ../pages.py scan . | grep -v swift
+      - run: |
+          cat > ../app/packages/ChatUI/Sources/ChatUI/Loom/zz_canary.loom <<'CANARY'
+          VStack {
+              Rect().cursor("pointingHnad").blend("multipy")
+              Text("a").lineBreak(.midle).fontDesign("round")
+              Text("a").font(size: 14, design: .serrif)
+          }
+          CANARY
+          python3 ../pages.py check "$PWD/rust/target/release/loomc" ../app app.tsv --profile "$(realpath ../host)"
+          python3 ../pages.py check "$PWD/rust/target/release/loomc" . loom.tsv
+      - uses: actions/upload-artifact@v4
+        with: { name: "pages-${{ matrix.tree }}", path: "*.tsv" }
+
+  pages-compare:
+    name: New warnings on all pages
+    needs: pages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+      - run: |
+          python3 .github/workflows/pages.py compare pages-before/app.tsv pages-after/app.tsv 1
+          python3 .github/workflows/pages.py compare pages-before/loom.tsv pages-after/loom.tsv 0
+
+  whole:
+    name: ${{ matrix.crate }} on ${{ matrix.os }}, ${{ matrix.tree }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        crate: [loom-compiler, loom-tools]
+        tree: [before, after]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
+      - if: matrix.tree == 'before'
+        run: git diff --name-only --diff-filter=A "$BASE" HEAD -- rust | xargs rm && git checkout "$BASE" -- rust
+      - working-directory: rust
+        run: |
+          status=0
+          RUST_MIN_STACK=67108864 cargo test --locked --no-fail-fast -p ${{ matrix.crate }} > out.txt 2>&1 || status=$?
+          grep -A12 -iE "overflow|panicked|SIG|0xc0|process didn't exit|^error" out.txt | cut -c1-300 | tail -60 || true
+          awk '/^test result/{p+=$4;f+=$6} END{print "TOTAL " p" passed, "f" failed"}' out.txt
+          echo "exit $status"
+          grep -E "^test .* \.\.\. " out.txt | tr -d '\r' | sed -E 's/ \.\.\. ok.*/ ok/; s/ \.\.\. FAILED.*/ FAILED/; s/ \.\.\. ignored.*/ ignored/' | sort > names.txt
+          grep FAILED names.txt || true
+          test "$(grep -c ' ok$' names.txt)" -gt 100
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.crate }}-${{ matrix.os }}-${{ matrix.tree }}
+          path: rust/names.txt
+
+  compare:
+    name: Before against after
+    needs: whole
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: |
+          bad=0
+          for before in *-before; do
+            after=${before%-before}-after
+            echo "== ${before%-before}: $(grep -c ' ok$' $before/names.txt) -> $(grep -c ' ok$' $after/names.txt) ok, $(grep -c FAILED $before/names.txt || true) -> $(grep -c FAILED $after/names.txt || true) failed"
+            grep FAILED $after/names.txt || true
+            diff $before/names.txt $after/names.txt | tee changes.txt || true
+            grep -q '^<' changes.txt && bad=1
+            grep '^>' changes.txt | grep -qv ' ok$' && bad=1
+          done
+          exit $bad
+
+  checks:
+    name: Format, bridges, unsafe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal -c rustfmt && rustup default stable
+      - name: Format
+        run: |
+          for file in $(git diff --name-only "$BASE" HEAD -- '*.rs'); do
+            here=$(dirname $file); cp $file $here/zz_after.rs; { git show "$BASE:$file" 2>/dev/null || true; } > $here/zz_before.rs
+            count() { rustfmt --edition 2024 --config skip_children=true --check $here/zz_$1.rs 2>/dev/null | grep -c '^Diff in' || true; }
+            before=$(count before); after=$(count after); rm $here/zz_*.rs
+            echo "$file: $before places before, $after after"; (( after <= before ))
+          done
+      - run: git diff --check "$BASE" HEAD -- Sources Tests rust && scripts/unsafe-diff.sh "$BASE" HEAD
+      - run: python3 -B tools/lint-bridges --ci && python3 -B tools/test_lint_bridges.py
+      - run: git diff --stat "$BASE" HEAD -- Sources Tests rust
+
+  clippy:
+    name: Clippy, ${{ matrix.tree }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [before, after]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 50, persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+      - if: matrix.tree == 'before'
+        run: git diff --name-only --diff-filter=A "$BASE" HEAD -- rust | xargs rm && git checkout "$BASE" -- rust
+      - working-directory: rust
+        run: |
+          cargo clippy --locked -p loom-compiler -p loom-tools --all-targets --message-format short -- --cap-lints warn > raw.txt 2>&1 || { tail -40 raw.txt; exit 1; }
+          grep -E '^(compiler|tools).*(warning|error)' raw.txt | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort | uniq -c > names.txt || true
+          wc -l names.txt; tail -3 raw.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: "clippy-${{ matrix.tree }}", path: rust/names.txt }
+
+  clippy-compare:
+    name: Clippy reports nothing new
+    needs: clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: wc -l clippy-*/names.txt && diff clippy-before/names.txt clippy-after/names.txt
