@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         part: [desktop, root]
-        at: [{ n: 0, rev: c3f27768b1b8f38cce64a450d9021a5c3cc19d33 }, { n: 20, rev: 90eea519afdfa4079a80b052de04182aec56cabc }, { n: 45, rev: f4efb1d7808eab1f35c8b1cbd9ea3914e802d4b3 }, { n: 80, rev: 4d9ec982be207f81f08a0f0cc4adca6e35708053 }, { n: 162, rev: e4747827d841aef4d89b2a06ed749d7ffc485dac }, { n: 426, rev: d96a7078e4d241cd84d4ef182152448ca9bb9140 }, { n: 900, rev: 59c4e22b4ab3fbb4e657da54d22ef85983db4569 }, { n: 2000, rev: b7f229f9d677a376a1bce540ff6cb5d21ca5d6c9 }]
+        at: [{ n: 0, rev: c3f27768b1b8f38cce64a450d9021a5c3cc19d33 }, { n: 20, rev: 90eea519afdfa4079a80b052de04182aec56cabc }, { n: 45, rev: f4efb1d7808eab1f35c8b1cbd9ea3914e802d4b3 }, { n: 80, rev: 4d9ec982be207f81f08a0f0cc4adca6e35708053 }, { n: 162, rev: e4747827d841aef4d89b2a06ed749d7ffc485dac }, { n: 426, rev: d96a7078e4d241cd84d4ef182152448ca9bb9140 }, { n: 900, rev: 59c4e22b4ab3fbb4e657da54d22ef85983db4569 }]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { ref: '${{ matrix.at.rev }}', persist-credentials: false }
@@ -40,6 +40,8 @@ jobs:
           echo "LD_LIBRARY_PATH=$PWD/target/release" >> "$GITHUB_ENV"
       - name: Sample of tests
         run: |
+          set +e +o pipefail
+          [ ${{ matrix.part }} = root ] && rm -f Tests/LoomUIPortableTests/InlineEmojiPlaybackTests.swift  # does not compile at some of these commits
           if [ ${{ matrix.part }} = desktop ]; then
               cd Devkit/desktop
               set -- 'LoomDesktopTests\.(FieldTests|FieldSpellingTests|FieldAffixTests|TextDragTests|TextMorphTests|QuoteTests|PinnedHeaderTests|IconSetTests|RustHostedSpoilersTests|ThumbLensTests|QuietPointerTests|ReorderTests)/'
