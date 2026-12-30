@@ -46,7 +46,7 @@ jobs:
           else
               set -- 'LoomUIPortableTests\.(LazyRowWindowTests|PortableFollowMotionTests|TextBackendTests|PortableViewPictureTests|NativeControlFactoryTests|PortableMinimalRevealTests)/|LoomTests\.(ProfilerTests|StringBuiltinTests|CRLFSplitTests|ExpressionLanguageTests|LayoutSessionTests|LayoutOptimizationTests|OneImplementationRatchetTests|UnsafeInventoryTests|CallMemoryTests)/|LoomLanguageServerTests\.'
           fi
-          swift build --build-tests > build.txt 2>&1 || { grep error: build.txt | head -20; exit 1; }
+          for try in 1 2 3 4; do swift build --build-tests > build.txt 2>&1 && break; echo "build $try failed"; grep -E 'error|bundle failed' build.txt | cut -c1-300 | head -20; [ $try = 4 ] && { tail -30 build.txt; exit 1; }; done
           timeout 1500 swift test --skip-build --filter "$1" > tests.txt 2>&1
           echo "exit $?"
           grep -oE "^Test Case '[^']+' (passed|failed)" tests.txt | awk '{ r = $NF; sub(/^Test Case \x27/, ""); sub(/\x27.*/, ""); print r, $0 }' > names
