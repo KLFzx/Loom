@@ -1,0 +1,248 @@
+name: Layer rules
+
+on:
+  push:
+    branches: [ci-layer-rule-tests]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: bbf4dd15eb8046301e05d1d616438c881ac61283
+  CARGO_TERM_COLOR: never
+
+jobs:
+  rust:
+    name: loom-motion on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
+      - name: Every deleted Swift test has a Rust test of its name that ran and passed
+        working-directory: rust
+        run: |
+          cargo test --locked -p loom-motion --test follow --test policy --test drawing 2>&1 | tr -d '\r' | tee named.txt
+          git diff "$BASE" HEAD -- ../Tests/LoomTests | grep -oE '^-    func test\w+' | sed 's/.*func //' | sort > deleted.txt
+          wc -l < deleted.txt
+          test "$(wc -l < deleted.txt)" -eq 54
+          while read -r name; do
+            grep -E "^test $name \.\.\. ok$" named.txt
+          done < deleted.txt
+          for name in testALeftViewPairsOnceWithItsID testAnAttachedViewIsNotALeftSource testOnlyTheLastViewWithTheSameIDIsTaken testAnEmptyIDIsNeverTakenAndLeavingKeepsTakenViews testCollectedLeftViewsSkipEmptyIDsAndClear; do
+            grep -E "^test $name \.\.\. ok$" named.txt
+          done
+      - name: The whole crate, with and without the change
+        working-directory: rust
+        run: |
+          cargo test --locked --no-fail-fast -p loom-motion > after.txt 2>&1 || true
+          git checkout "$BASE" -- motion
+          cargo test --locked --no-fail-fast -p loom-motion > before.txt 2>&1 || true
+          for tree in before after; do
+            echo "== $tree"; grep -E "^test result|^error" $tree.txt
+            grep -E "^test .* \.\.\. " $tree.txt | tr -d '\r' | sort > $tree.names
+            grep FAILED $tree.names || true
+            wc -l < $tree.names
+            test "$(grep -c ' ok$' $tree.names)" -gt 200
+          done
+          diff before.names after.names
+
+  checks:
+    name: Format, clippy, bridges, unsafe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: cd rust/motion && rustfmt --edition 2024 --check tests/drawing.rs
+      - run: git diff --check "$BASE" HEAD -- Sources Tests rust && scripts/unsafe-diff.sh "$BASE" HEAD
+      - run: python3 -B tools/lint-bridges --ci && python3 -B tools/test_lint_bridges.py
+      - run: git diff --stat "$BASE" HEAD -- Sources Tests rust && git diff --shortstat "$BASE" HEAD -- '*.swift'
+      - name: Clippy reports nothing new
+        working-directory: rust
+        run: |
+          cargo clippy --locked -p loom-motion --all-targets --message-format short > after.log 2>&1 || { tail -40 after.log; exit 1; }
+          git checkout "$BASE" -- motion; touch motion/src/lib.rs motion/tests/*.rs
+          cargo clippy --locked -p loom-motion --all-targets --message-format short > before.log 2>&1
+          for tree in before after; do
+            tail -2 $tree.log
+            grep -E '^motion.*(warning|error)' $tree.log | tr '\\' '/' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort > $tree.txt || true
+            wc -l $tree.txt
+          done
+          diff before.txt after.txt
+
+  broken:
+    name: Broken rules in ${{ matrix.file }} fail their tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        file: [layer_motion, follow, policy, scheduler]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - working-directory: rust
+        run: |
+          cat > "$RUNNER_TEMP/break.py" <<'PY'
+          import pathlib, subprocess, sys
+          part = sys.argv[1]
+          suite = {"layer_motion": ["drawing"], "follow": ["follow"], "policy": ["policy", "follow"], "scheduler": ["policy"]}[part]
+          path = pathlib.Path(f"motion/src/{part}.rs")
+          whole = path.read_text()
+          rules = {
+              "layer_motion": [
+                  ("the kept views always count as empty", "        self.before.is_empty()\n    }", "        true\n    }", ["testALeftViewPairsOnceWithItsID", "testCollectedLeftViewsSkipEmptyIDsAndClear"]),
+                  ("a taken view is not remembered", "self.taken.insert(link)", "!self.taken.contains(&link)", ["testALeftViewPairsOnceWithItsID", "testAnEmptyIDIsNeverTakenAndLeavingKeepsTakenViews"]),
+                  ("an attached view is a source", "if !attached(*link, *place) && let", "if (attached(*link, *place) || true) && let", ["testAnAttachedViewIsNotALeftSource"]),
+                  ("the first view of an ID wins", "self.left.insert(key, (*link, *place));", "self.left.entry(key).or_insert((*link, *place));", ["testOnlyTheLastViewWithTheSameIDIsTaken", "testCollectedLeftViewsSkipEmptyIDsAndClear"]),
+                  ("a view without an ID is taken", "if id.is_empty() || self.before.is_empty() {", "if self.before.is_empty() {", ["testAnEmptyIDIsNeverTakenAndLeavingKeepsTakenViews"]),
+                  ("leaving forgets the taken views", "if !leaving {", "if true {", ["testAnEmptyIDIsNeverTakenAndLeavingKeepsTakenViews"]),
+                  ("the duration has no limit", "min(seconds, limit)", "seconds", ["testTheStyleDurationIsLimitedForTheDefaultTiming"]),
+              ],
+              "follow": [
+                  ("a move adds the wrong way", "self.offset.y += from.y - to.y", "self.offset.y -= from.y - to.y", ["testAFrameThatGrowsFromItsTopLeftCornerLeavesTheFollowerInPlace"]),
+                  ("a linear turn has one step", "if linear { 2 } else { 8 }", "if linear { 1 } else { 8 }", ["testALinearTurnIsSampledEveryFourDegreesAndAtLeastTwice"]),
+                  ("an opacity is set every time", "(shown() != value)", "(shown() != value || true)", ["testAnOpacityIsSetOnceAndRemembered"]),
+              ],
+              "policy": [
+                  ("a cube frame is not taken in the middle", "(i as f64 + 0.5)", "(i as f64)", ["testDiscreteFramesSampleIntervalMidpointsInBothDirections"]),
+                  ("an appearing animation is not stalled", 'key.starts_with("appear") || ', "", ["testRepeatsForeverAndStalledAnimationRules"]),
+                  ("a begin time fills backwards", "(Some(begin), false)", "(Some(begin), true)", ["testAnimationBeginTimePlanBranches"]),
+                  ("the completion is not claimed", "                pending = None;\n", "", ["testUnplayedAndEmptyTargetsRunCompletionAfterForgetMirrors", "testFirstMirroredTargetClaimsCompletionAndNilLayersAreSkipped"]),
+                  ("a slot is kept without being retained", "attached && retained", "attached", ["testASlotIsKeptWhileItIsInAWindow"]),
+                  ("a mirror turns around another point", "size.width * (0.5 - anchor.x)", "size.width * (0.5 + anchor.x)", ["testAMirrorTurnsAroundTheMiddle"]),
+              ],
+              "scheduler": [
+                  ("a frame inside a frame is a top level one", "let nested = self.in_frame() || !drains;", "let nested = !drains;", ["testHostWorkQueueingAndNestedFrameDecisions"]),
+                  ("a removed item leaves at the first frame", "replace(&mut self.committed, take(&mut self.removed))", "{ replace(&mut self.committed, vec![]); take(&mut self.removed) }", ["testAnItemLeavesOnTheSecondFrameAfterItsRemoval"]),
+              ],
+          }[part]
+          def run():
+              tests = [a for name in suite for a in ("--test", name)]
+              out = subprocess.run(["cargo", "test", "--locked", "--no-fail-fast", "-p", "loom-motion", *tests], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+              lines = [line for line in out.splitlines() if line.startswith("test ") and " ... " in line]
+              return out, [t for t in lines if t.endswith("FAILED")], [t for t in lines if t.endswith("ok")]
+          out, failed, passed = run()
+          print("unbroken:", len(passed), "passed,", len(failed), "failed")
+          assert passed and not failed, out
+          bad = False
+          for title, old, new, names in rules:
+              assert whole.count(old) == 1, (title, whole.count(old))
+              path.write_text(whole.replace(old, new))
+              out, failed, passed = run()
+              print("\n== " + title, *failed, sep="\n")
+              missed = [n for n in names if f"test {n} ... FAILED" not in failed]
+              print("not caught by:", missed)
+              if missed: bad = True; print(out[-3000:])
+          path.write_text(whole)
+          sys.exit(bad)
+          PY
+          python3 "$RUNNER_TEMP/break.py" ${{ matrix.file }}
+
+  swift:
+    name: Swift on ${{ matrix.os }}, ${{ matrix.tree }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        tree: [change, base]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - name: The files from before
+        if: matrix.tree == 'base'
+        run: git checkout "$BASE" -- Sources Tests rust && git diff --stat "$BASE" -- Sources Tests rust
+      - name: Import Swift signing keys for Swiftly
+        if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.4.4'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version && swift --version
+      - name: The Rust library
+        if: runner.os != 'Windows'
+        run: bash Scripts/build-rust.sh
+      - name: The Rust library on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File Scripts\build-rust.ps1
+      - name: The tests that stay
+        run: |
+          flags=()
+          [[ "$RUNNER_OS" == Windows ]] && flags=(-Xlinker /STACK:8388608)
+          status=0
+          MSYS2_ARG_CONV_EXCL=/STACK: swift test "${flags[@]}" --filter '^LoomTests\.(MatchedViews|Retirement|KeyframePlaybackPlan|InputEventsPolicy|FollowedMotion|OpacityFollow|KeyframeMaskPolicy|InactivePausePolicy|FrameCommitScheduler|SlotRules|CubeTurnPlan)Tests/' > tests.txt 2>&1 || status=$?
+          grep -E "error:|fatal|Executed" tests.txt | cut -c1-400 | head -40 || true
+          grep -E "Test Case .* (passed|failed)" tests.txt || true
+          expected=8; [[ "${{ matrix.tree }}" == base ]] && expected=62
+          (( status == 0 )) || tail -60 tests.txt
+          test "$(grep -cE "Test Case .* passed" tests.txt)" -eq $expected
+          exit $status
+      - name: All of LoomTests
+        run: |
+          flags=()
+          [[ "$RUNNER_OS" == Windows ]] && flags=(-Xlinker /STACK:8388608)
+          : > all.txt
+          for letters in A-B C D-E F-H I-K L M-O P Q-R S T-Z; do
+            MSYS2_ARG_CONV_EXCL=/STACK: swift test --skip-build "${flags[@]}" --filter "^LoomTests\.[$letters]" > part.txt 2>&1 || echo "$letters: exit $?"
+            grep -E "Executed .* tests" part.txt | tail -1 || tail -20 part.txt
+            cat part.txt >> all.txt
+          done
+          tr -d '\r' < all.txt | grep -oE "Test Case .* (passed|failed|skipped)" | sed -E "s/^Test Case +//; s/-?\[?(LoomTests\.)?//; s/[]']//g" | sort -u > names.txt
+          wc -l < names.txt
+          grep 'failed$' names.txt || echo "no failures"
+          test "$(wc -l < names.txt)" -gt 1500
+      - uses: actions/upload-artifact@v4
+        with:
+          name: names-${{ matrix.os }}-${{ matrix.tree }}
+          path: names.txt
+
+  compare:
+    name: LoomTests before and after
+    needs: swift
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: |
+          for os in ubuntu-24.04 windows-latest; do
+            echo "== $os"
+            diff names-$os-base/names.txt names-$os-change/names.txt > $os.diff || true
+            grep '^>' $os.diff || true
+            grep -c '^<' $os.diff
+            test "$(grep -c '^<.*passed$' $os.diff)" -eq 54
+            test "$(grep -c '^[<>]' $os.diff)" -eq 54
+          done
