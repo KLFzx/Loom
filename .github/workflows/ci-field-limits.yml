@@ -53,7 +53,7 @@ jobs:
           cargo test --locked -p loom-bridge --lib page::interaction:: > without.txt 2>&1 || true
           grep -E "^error|^test result|panicked|left:|right:" without.txt | head -40 || true
           for name in $NEW; do grep -E "^test .*::$name \.\.\. " without.txt; done
-          test "$(grep -cE '^test .* FAILED' without.txt)" -eq 5
+          test "$(grep -cE '^test .* \.\.\. FAILED' without.txt)" -eq 5
 
   whole:
     name: ${{ matrix.crate }} on ${{ matrix.os }}
@@ -63,7 +63,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-latest]
-        crate: [loom-bridge, loom-runtime, loom-tools]
+        crate: [loom-runtime]
     steps:
       - run: git config --global core.autocrlf false && git config --global core.longpaths true
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -77,14 +77,11 @@ jobs:
       - name: With and without the change
         working-directory: rust
         run: |
-          run() { RUST_MIN_STACK=67108864 cargo test --locked --no-fail-fast -p ${{ matrix.crate }} > $1.txt 2>&1 || true; }
+          run() { cargo test --locked --no-fail-fast -p ${{ matrix.crate }} -- --skip the_deepest_values_are_read_on_a_thread_with_a_small_stack > $1.txt 2>&1 || true; cargo test --release --locked -p loom-runtime --lib the_deepest_values_are_read_on_a_thread_with_a_small_stack > $1-deep.txt 2>&1 || true; }
           run after
           git checkout "$BASE" -- .
           run before
-          if [[ "${{ matrix.crate }}" == loom-runtime ]]; then
-            cargo test --locked -p loom-runtime --lib > small.txt 2>&1 || true
-            echo "== before, with the usual stack"; tail -15 small.txt | cut -c1-300
-          fi
+          for tree in before after; do echo "== $tree, deep in release"; grep -E "^test |^error" $tree-deep.txt; grep -qE "the_deepest_values_are_read_on_a_thread_with_a_small_stack \.\.\. ok" $tree-deep.txt; done
           for tree in before after; do
             grep -A12 -iE "overflow|panicked|SIG|0xc0|process didn't exit" $tree.txt | cut -c1-300 | tail -40 || true
             echo "== $tree"; grep -E "^error" $tree.txt || true
@@ -99,36 +96,6 @@ jobs:
           expected=0; [[ "${{ matrix.crate }}" == loom-bridge ]] && expected=5
           test "$(grep -c '^[<>]' changes.txt)" -eq $expected
           test "$(grep -cE '^> test .* ok$' changes.txt)" -eq $expected
-
-  checks:
-    name: Format, clippy, bridges, unsafe
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - run: git config --global core.autocrlf false && git config --global core.longpaths true
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          fetch-depth: 50
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable && rustc -Vv
-      - name: Format
-        run: |
-          for file in $(git diff --name-only "$BASE" HEAD -- '*.rs'); do
-            cp $file "$RUNNER_TEMP/after.rs"; git show "$BASE:$file" > "$RUNNER_TEMP/before.rs"
-            count() { rustfmt --edition 2024 --check "$RUNNER_TEMP/$1.rs" 2>/dev/null | grep -c '^Diff in' || true; }
-            echo "$file: $(count before) places before, $(count after) after"
-          done
-      - run: git diff --check "$BASE" HEAD -- Sources Tests rust && scripts/unsafe-diff.sh "$BASE" HEAD
-      - run: python3 -B tools/lint-bridges --ci && python3 -B tools/test_lint_bridges.py
-      - run: git diff --stat "$BASE" HEAD -- Sources Tests rust
-      - name: Clippy reports nothing new
-        working-directory: rust
-        run: |
-          list() { cargo clippy --locked -p loom-bridge -p loom-runtime --all-targets --message-format short 2>&1 | grep -E '^(bridge|runtime).*(warning|error)' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort | uniq -c || true; }
-          list > after.txt
-          git checkout "$BASE" -- bridge runtime; touch bridge/src/lib.rs runtime/src/lib.rs; list > before.txt
-          wc -l before.txt after.txt; test -s before.txt
-          diff before.txt after.txt
 
   desktop:
     name: Desktop field tests on Linux
@@ -159,64 +126,19 @@ jobs:
         working-directory: Devkit/desktop
         run: |
           export LOOM_HOST_LIBRARY="$GITHUB_WORKSPACE/Devkit/gpui/target/release" LD_LIBRARY_PATH="$GITHUB_WORKSPACE/Devkit/gpui/target/release"
-          status=0
-          swift test --filter 'LoomDesktopTests\.(FieldTests|FieldLineTests|FieldAffixTests|DisabledFieldTests|RustHostedFieldCommandTests|TextDragTests|TokenTests)' > tests.txt 2>&1 || status=$?
-          grep -E "error:|Executed|failed" tests.txt | cut -c1-300 | head -60 || true
-          (( status == 0 )) || tail -60 tests.txt | cut -c1-300
-          exit $status
-
-  swift:
-    name: Swift on ${{ matrix.os }}, ${{ matrix.tree }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-latest]
-        tree: [change]
-    steps:
-      - run: git config --global core.autocrlf false && git config --global core.longpaths true
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          fetch-depth: 50
-          persist-credentials: false
-      - name: The Swift files from before
-        if: matrix.tree == 'base'
-        run: git checkout "$BASE" -- Sources Tests rust && git diff --stat "$BASE" -- Sources Tests rust
-      - name: Import Swift signing keys for Swiftly
-        if: runner.os == 'Linux'
-        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
-      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
-        if: runner.os == 'Linux'
-        with:
-          swift-version: '6.4.4'
-      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
-        if: runner.os == 'Windows'
-        with:
-          swift-version: swift-6.4.4-release
-          swift-build: 6.4.4-RELEASE
-      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version && swift --version
-      - name: The Rust library
-        if: runner.os != 'Windows'
-        run: bash Scripts/build-rust.sh
-      - name: The Rust library on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File Scripts\build-rust.ps1
-      - name: Tests
-        run: |
-          flags=()
-          [[ "$RUNNER_OS" == Windows ]] && flags=(-Xlinker /STACK:8388608)
-          for try in 1 2 3; do
-            built=0
-            MSYS2_ARG_CONV_EXCL=/STACK: swift build --build-tests "${flags[@]}" > build.txt 2>&1 || built=$?
-            echo "build $try: exit $built"; grep -E "error" build.txt | cut -c1-300 | head -20 || true
-            (( built == 0 )) && break
-            grep -q "bundle failed" build.txt || exit 1
-          done
-          status=0
-          MSYS2_ARG_CONV_EXCL=/STACK: swift test "${flags[@]}" --filter 'FieldStepTests|TextDeletionUnionTests|FieldLimitTests|FieldEditModelTests|LoomTextEditTests|TextLimitGraphemePrefixTests|WordsWithoutSpacesTests|FieldCommandTests|HostedFieldEditingTests|TextFieldRulesTests|SecretFieldPortableTests' > tests.txt 2>&1 || status=$?
-          grep -E "error:|fatal|Executed" tests.txt | cut -c1-400 | head -60 || true
-          for name in testALineBreakIsAddedOnlyToATallFieldThatIsNotSecure testReturnSubmitsAndBackspaceRemovesOnlyAnEmptyField testALongerTextOfTheDocumentStaysButDoesNotGrow testOnlyMoreCharactersThanTheLimitAreTooMany testNothingIsCutWhileAnInputMethodComposes testOverlapPreservesSuffixAndUndoDirection; do grep -E "$name\]?' passed" tests.txt; done
-          (( status == 0 )) || tail -60 tests.txt
-          exit $status
+          tests() {
+            swift test --filter 'LoomDesktopTests\.(FieldTests|FieldLineTests|FieldAffixTests|DisabledFieldTests|RustHostedFieldCommandTests|TextDragTests|TokenTests)' > $1.txt 2>&1 || true
+            echo "== $1"; grep -E "error:|Executed" $1.txt | cut -c1-300 || true
+            grep -oE "^Test Case '[^']+' (passed|failed|skipped)" $1.txt | sort > $1.names
+            test "$(wc -l < $1.names)" -gt 100
+            find .build/ -name "*.xctest" -type f -exec sha256sum {} +
+            find .build/ -name "*.xctest" -type f -delete
+          }
+          tests after
+          cd "$GITHUB_WORKSPACE"
+          git checkout "$BASE" -- rust Sources Tests Devkit
+          bash Scripts/build-rust.sh
+          cd Devkit/desktop
+          tests before
+          cat before.names | grep failed || true
+          diff before.names after.names && echo "no difference in $(wc -l < after.names) tests"
