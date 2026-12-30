@@ -1,0 +1,56 @@
+name: Live signature
+
+on:
+  push:
+    branches: [ci-live-signature]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  proof:
+    name: proof on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false }
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
+      - working-directory: rust
+        run: cargo test --locked --no-fail-fast -p loom-tools --test live_signature
+  swift:
+    name: Swift readers on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04]
+    steps:
+      - run: |
+          cat > read.swift <<'SWIFT'
+          import Foundation
+          let data = Data([0xEF, 0xBB, 0xBF, 0x61])
+          let file = URL(fileURLWithPath: "signed.loom")
+          try data.write(to: file)
+          print("String(data:encoding:) keeps", String(data: data, encoding: .utf8)!.unicodeScalars.count, "scalars")
+          print("String(contentsOf:encoding:) keeps", try String(contentsOf: file, encoding: .utf8).unicodeScalars.count)
+          print("String(decoding:as:) keeps", String(decoding: data, as: UTF8.self).unicodeScalars.count)
+          SWIFT
+          swift --version
+          swift read.swift
