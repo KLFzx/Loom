@@ -1,0 +1,222 @@
+name: Field limits
+
+on:
+  push:
+    branches: [ci-field-limits]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: e4747827d841aef4d89b2a06ed749d7ffc485dac
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 1
+  NEW: a_text_of_the_document_longer_than_the_limit_can_be_replaced_and_does_not_grow a_field_within_its_limit_cuts_what_was_typed_and_keeps_whole_characters a_limit_follows_a_text_set_by_the_document_and_undo_brings_back_a_longer_one a_word_moves_inside_a_text_longer_than_the_limit only_a_tall_text_field_takes_a_line_break
+
+jobs:
+  page:
+    name: New page tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable && rustc -Vv
+      - name: They pass with the change
+        working-directory: rust
+        run: |
+          cargo test --locked -p loom-bridge --lib page::interaction:: > with.txt 2>&1 || true
+          grep -E "^error|^test result|FAILED|panicked" -A5 with.txt | head -80 || true
+          for name in $NEW; do grep -E "^test .*::$name \.\.\. " with.txt; done
+          for name in $NEW; do grep -qE "^test .*::$name \.\.\. ok" with.txt; done
+          ! grep -E "^test .* FAILED" with.txt
+      - name: Without the change all five fail
+        if: always()
+        working-directory: rust
+        run: |
+          git checkout "$BASE" -- runtime
+          cargo test --locked -p loom-bridge --lib page::interaction:: > without.txt 2>&1 || true
+          grep -E "^error|^test result|panicked|left:|right:" without.txt | head -40 || true
+          for name in $NEW; do grep -E "^test .*::$name \.\.\. " without.txt; done
+          test "$(grep -cE '^test .* FAILED' without.txt)" -eq 5
+
+  whole:
+    name: ${{ matrix.crate }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        crate: [loom-bridge, loom-runtime, loom-tools]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - name: Libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable && rustc -Vv
+      - name: With and without the change
+        working-directory: rust
+        run: |
+          run() { RUST_MIN_STACK=67108864 cargo test --locked --no-fail-fast -p ${{ matrix.crate }} > $1.txt 2>&1 || true; }
+          run after
+          git checkout "$BASE" -- .
+          run before
+          if [[ "${{ matrix.crate }}" == loom-runtime ]]; then
+            cargo test --locked -p loom-runtime --lib > small.txt 2>&1 || true
+            echo "== before, with the usual stack"; tail -15 small.txt | cut -c1-300
+          fi
+          for tree in before after; do
+            grep -A12 -iE "overflow|panicked|SIG|0xc0|process didn't exit" $tree.txt | cut -c1-300 | tail -40 || true
+            echo "== $tree"; grep -E "^error" $tree.txt || true
+            awk '/^test result/{p+=$4;f+=$6} END{print p" passed, "f" failed"}' $tree.txt
+            grep -E "^test .* \.\.\. " $tree.txt | tr -d '\r' | sed -E 's/ \.\.\. ok.*/ ok/; s/ \.\.\. FAILED.*/ FAILED/; s/ \.\.\. ignored.*/ ignored/' | sort > $tree.names
+            grep FAILED $tree.names || true
+            test "$(grep -c ' ok$' $tree.names)" -gt 100
+          done
+          grep "random_trees_have_the_frames" before.names after.names || true
+          diff before.names after.names > changes.txt || true
+          cat changes.txt
+          expected=0; [[ "${{ matrix.crate }}" == loom-bridge ]] && expected=5
+          test "$(grep -c '^[<>]' changes.txt)" -eq $expected
+          test "$(grep -cE '^> test .* ok$' changes.txt)" -eq $expected
+
+  checks:
+    name: Format, clippy, bridges, unsafe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable && rustc -Vv
+      - name: Format
+        run: |
+          for file in $(git diff --name-only "$BASE" HEAD -- '*.rs'); do
+            cp $file "$RUNNER_TEMP/after.rs"; git show "$BASE:$file" > "$RUNNER_TEMP/before.rs"
+            count() { rustfmt --edition 2024 --check "$RUNNER_TEMP/$1.rs" 2>/dev/null | grep -c '^Diff in' || true; }
+            echo "$file: $(count before) places before, $(count after) after"
+          done
+      - run: git diff --check "$BASE" HEAD -- Sources Tests rust && scripts/unsafe-diff.sh "$BASE" HEAD
+      - run: python3 -B tools/lint-bridges --ci && python3 -B tools/test_lint_bridges.py
+      - run: git diff --stat "$BASE" HEAD -- Sources Tests rust
+      - name: Clippy reports nothing new
+        working-directory: rust
+        run: |
+          list() { cargo clippy --locked -p loom-bridge -p loom-runtime --all-targets --message-format short 2>&1 | grep -E '^(bridge|runtime).*(warning|error)' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort | uniq -c || true; }
+          list > after.txt
+          git checkout "$BASE" -- bridge runtime; touch bridge/src/lib.rs runtime/src/lib.rs; list > before.txt
+          wc -l before.txt after.txt; test -s before.txt
+          diff before.txt after.txt
+
+  desktop:
+    name: Desktop field tests on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ffmpeg
+      - name: Libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+      - run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.4.4'
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable && rustc -Vv
+      - run: bash Scripts/build-rust.sh
+      - name: The window library
+        working-directory: Devkit/gpui
+        run: |
+          CARGO_PROFILE_RELEASE_LTO=off cargo rustc --release --locked --lib --crate-type cdylib --features capture -- -C link-arg=-Wl,-soname,libloom_gpui.so > gpui.txt 2>&1 || { tail -40 gpui.txt; exit 1; }
+          ls -l target/release/libloom_gpui.so
+      - name: Tests
+        working-directory: Devkit/desktop
+        run: |
+          export LOOM_HOST_LIBRARY="$GITHUB_WORKSPACE/Devkit/gpui/target/release" LD_LIBRARY_PATH="$GITHUB_WORKSPACE/Devkit/gpui/target/release"
+          status=0
+          swift test --filter 'LoomDesktopTests\.(FieldTests|FieldLineTests|FieldAffixTests|DisabledFieldTests|RustHostedFieldCommandTests|TextDragTests|TokenTests)' > tests.txt 2>&1 || status=$?
+          grep -E "error:|Executed|failed" tests.txt | cut -c1-300 | head -60 || true
+          (( status == 0 )) || tail -60 tests.txt | cut -c1-300
+          exit $status
+
+  swift:
+    name: Swift on ${{ matrix.os }}, ${{ matrix.tree }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        tree: [change]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - name: The Swift files from before
+        if: matrix.tree == 'base'
+        run: git checkout "$BASE" -- Sources Tests rust && git diff --stat "$BASE" -- Sources Tests rust
+      - name: Import Swift signing keys for Swiftly
+        if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.4.4'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version && swift --version
+      - name: The Rust library
+        if: runner.os != 'Windows'
+        run: bash Scripts/build-rust.sh
+      - name: The Rust library on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File Scripts\build-rust.ps1
+      - name: Tests
+        run: |
+          flags=()
+          [[ "$RUNNER_OS" == Windows ]] && flags=(-Xlinker /STACK:8388608)
+          for try in 1 2 3; do
+            built=0
+            MSYS2_ARG_CONV_EXCL=/STACK: swift build --build-tests "${flags[@]}" > build.txt 2>&1 || built=$?
+            echo "build $try: exit $built"; grep -E "error" build.txt | cut -c1-300 | head -20 || true
+            (( built == 0 )) && break
+            grep -q "bundle failed" build.txt || exit 1
+          done
+          status=0
+          MSYS2_ARG_CONV_EXCL=/STACK: swift test "${flags[@]}" --filter 'FieldStepTests|TextDeletionUnionTests|FieldLimitTests|FieldEditModelTests|LoomTextEditTests|TextLimitGraphemePrefixTests|WordsWithoutSpacesTests|FieldCommandTests|HostedFieldEditingTests|TextFieldRulesTests|SecretFieldPortableTests' > tests.txt 2>&1 || status=$?
+          grep -E "error:|fatal|Executed" tests.txt | cut -c1-400 | head -60 || true
+          for name in testALineBreakIsAddedOnlyToATallFieldThatIsNotSecure testReturnSubmitsAndBackspaceRemovesOnlyAnEmptyField testALongerTextOfTheDocumentStaysButDoesNotGrow testOnlyMoreCharactersThanTheLimitAreTooMany testNothingIsCutWhileAnInputMethodComposes testOverlapPreservesSuffixAndUndoDirection; do grep -E "$name\]?' passed" tests.txt; done
+          (( status == 0 )) || tail -60 tests.txt
+          exit $status
