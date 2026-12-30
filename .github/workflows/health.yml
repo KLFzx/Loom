@@ -1,0 +1,560 @@
+name: Health check
+
+# gh workflow run health.yml -R KLFzx/Loom --ref ci-health [-f ref=<commit or branch>] [-f repo=KLFzx/Loom]
+# A green job means only what its summary lists. The "Report" job prints every summary together.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit, branch or tag to check
+        default: rust
+      repo:
+        description: Repository that holds it
+        default: TelegramMessenger/Loom
+  push:
+    branches: [ci-health]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  REPO: ${{ inputs.repo || 'TelegramMessenger/Loom' }}
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+  # cargo_run.py <label> <folder> [cargo test arguments]: all tests, then every failed one once more.
+  CARGO_RUN: |
+    import os, re, subprocess, sys
+    from pathlib import Path
+
+    label, folder, *args = sys.argv[1:]
+    out = Path(os.environ["OUT"])
+    split = args.index("--") if "--" in args else len(args)
+    cargo, harness = args[:split], args[split + 1:]
+
+
+    def run(name, extra):
+        log = out / (re.sub(r"\W+", "-", f"{label}-{name}")[:150] + ".txt")
+        with open(log, "wb") as f:
+            code = subprocess.run(["cargo", "test", "--locked", "--no-fail-fast", *cargo, "--", *harness, *extra], cwd=folder, stdout=f, stderr=subprocess.STDOUT).returncode
+        text = log.read_text(encoding="utf-8", errors="replace").replace("\r", "")
+        results, binary = {}, "?"
+        for line in text.splitlines():
+            if m := re.match(r"\s+(?:Running|Doc-tests) (.+?)(?: \(.*\))?$", line):
+                binary = m[1]
+            elif m := re.match(r"test (.+?)(?: - should panic)? \.\.\. (ok|FAILED|ignored)", line):
+                results[(binary, m[1])] = m[2]
+        return code, text, results
+
+
+    code, text, results = run("first", [])
+    failed = sorted(k for k, r in results.items() if r == "FAILED")
+    again = run("again", ["--exact", *sorted({n for _, n in failed})])[2] if failed else {}
+    broken = [l for l in text.splitlines() if re.match(r"error(\[E\d+\])?:|.*has overflowed its stack|\s+process didn't exit|.*\(signal: ", l)]
+    count = {r: list(results.values()).count(r) for r in ("ok", "FAILED", "ignored")}
+    lines = [f"### {label}: {count['ok']} passed, {count['FAILED']} failed, {count['ignored']} ignored, cargo exit {code}"]
+    for binary, name in failed:
+        block = re.search(rf"^---- {re.escape(name)} stdout ----\n(.*?)(?=^---- |^failures:|\Z)", text, re.M | re.S)
+        error = " / ".join(l.strip() for l in (block[1] if block else "").splitlines() if l.strip() and not l.startswith("note:"))
+        second = {"ok": "PASSED on rerun", "FAILED": "failed again"}.get(again.get((binary, name)), "no result on rerun")
+        lines.append(f"- `{name}` ({binary}), {second}: `{error[:400]}`")
+    if code and (broken or not failed):
+        lines += ["", "Build errors and crashed binaries:", "```", *(broken or text.splitlines()[-30:])[:60], "```"]
+    with open(out / "summary.md", "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n\n")
+    print("\n".join(lines))
+    sys.exit(1 if code or not count["ok"] else 0)
+
+  # swift_run.py <label> [flags of swift build and test]: builds, runs every test in batches, reruns each failure once.
+  SWIFT_RUN: |
+    import collections, os, re, signal, subprocess, sys
+    from pathlib import Path
+
+    label, *flags = sys.argv[1:]
+    out = Path(os.environ["OUT"])
+    windows = os.name == "nt"
+    line = re.compile(r"Test Case '(?:-\[)?([^']+?)\]?' (passed|failed|skipped)")
+
+
+    def launch(command, name, limit):
+        log = out / (re.sub(r"\W+", "-", f"{label}-{name}")[:150] + ".txt")
+        with open(log, "wb") as f:
+            process = subprocess.Popen(command, stdout=f, stderr=subprocess.STDOUT, start_new_session=not windows)
+            try:
+                code = process.wait(limit)
+            except subprocess.TimeoutExpired:
+                if windows:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)])
+                else:
+                    os.killpg(process.pid, signal.SIGKILL)
+                code = "timeout"
+                process.wait()
+        return log.read_text(encoding="utf-8", errors="replace").replace("\r", ""), code
+
+
+    def report(lines, status):
+        with open(out / "summary.md", "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n\n")
+        print("\n".join(lines).encode("ascii", "replace").decode())
+        sys.exit(status)
+
+
+    for attempt in (1, 2, 3):
+        text, code = launch(["swift", "build", "--build-tests", *flags], "build", 3600)
+        if code == 0 or "bundle failed" not in text:
+            break
+    if code != 0:
+        errors = list(dict.fromkeys(l for l in text.splitlines() if "error" in l))
+        report([f"### {label}: BUILD FAILED, no test ran", "```", *(errors or text.splitlines()[-30:])[:60], "```"], 1)
+
+    listed = subprocess.run(["swift", "test", "list", "--skip-build", *flags], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    classes = collections.defaultdict(list)
+    for test in listed.stdout.splitlines():
+        if m := re.match(r"(\w+\.\w+)/(\w+)", test.strip()):
+            classes[m[1]].append(m[2])
+    if not classes:
+        report([f"### {label}: no tests listed", "```", *listed.stderr.splitlines()[-30:], "```"], 1)
+
+    errors, other = {}, []
+
+
+    def test(name, pattern, limit=900):
+        text, code = launch(["swift", "test", "--skip-build", *flags, "--filter", pattern], name, limit)
+        for l in text.splitlines():
+            if m := re.search(r": error: (?:-\[)?(?:\w+\.)?(\w+)[ .](\w+)\]? : (.*)", l):
+                errors.setdefault(f"{m[1]}.{m[2]}", m[3])
+            elif l.startswith("\u2718") or re.search(r"Test run with .* failed", l):
+                other.append(l)
+        found = {}
+        for full, result in line.findall(text):
+            parts = re.split(r"[ .]", full)
+            found[".".join(parts[-2:])] = result
+        return found, text, code
+
+
+    batches, size = [[]], 0
+    for path, methods in classes.items():
+        weight = sum(len(path) + len(m) + 2 for m in methods)
+        if batches[-1] and size + weight > (20000 if windows else 90000):
+            batches.append([])
+            size = 0
+        batches[-1].append(path)
+        size += weight
+
+    results = {}
+    for i, batch in enumerate(batches):
+        found, text, code = test(f"batch{i}", "^(" + "|".join(map(re.escape, batch)) + ")/", 1200)
+        results.update(found)
+        print(f"batch {i + 1}/{len(batches)}: exit {code}, {len(found)} results", flush=True)
+
+    key = lambda path, method: f"{path.split('.')[-1]}.{method}"
+    crashed = []
+    for path, methods in classes.items():
+        if all(key(path, m) in results for m in methods):
+            continue
+        results.update(test(f"class-{path}", "^" + re.escape(path) + "/")[0])
+        for m in [m for m in methods if key(path, m) not in results]:
+            found, text, code = test(f"one-{path}-{m}", "^" + re.escape(f"{path}/{m}") + "$", 300)
+            results.update(found)
+            if key(path, m) not in results:
+                tail = next((l for l in reversed(text.splitlines()) if re.search(r"error|Fatal|fatal|Crash|signal", l)), "")
+                crashed.append(f"- `{path}/{m}`: no result, exit {code}: `{tail[:300]}`")
+
+    failed = []
+    for path, methods in classes.items():
+        bad = [m for m in methods if results.get(key(path, m)) == "failed"]
+        if not bad:
+            continue
+        first = {m: errors.get(key(path, m), "") for m in bad}
+        found = test(f"again-{path}", "^" + re.escape(path) + "/(" + "|".join(bad) + ")$", 600)[0]
+        for m in bad:
+            second = {"passed": "PASSED on rerun", "failed": "failed again"}.get(found.get(key(path, m)), "no result on rerun")
+            failed.append(f"- `{path}/{m}`, {second}: `{first[m][:400]}`")
+
+    count = collections.Counter(results.values())
+    total = sum(map(len, classes.values()))
+    lines = [f"### {label}: {total} listed, {count['passed']} passed, {count['failed']} failed, {count['skipped']} skipped, {len(crashed)} without a result"]
+    lines += failed + crashed + [f"- swift-testing: `{l[:300]}`" for l in dict.fromkeys(other)]
+    report(lines, 1 if failed or crashed or other or not count["passed"] else 0)
+
+jobs:
+  resolve:
+    name: Commit to check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - id: sha
+        env:
+          REF: ${{ inputs.ref || 'rust' }}
+        run: |
+          sha=$(gh api "repos/$REPO/commits/$REF" --jq .sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Checking $REPO@$sha ($REF)" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh api "repos/$REPO/commits/$sha" --jq '.commit.committer.date + " " + (.commit.message | split("\n")[0])' | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+  rust:
+    name: Rust tests on ${{ matrix.os }}
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { repository: "${{ env.REPO }}", ref: "${{ needs.resolve.outputs.sha }}", persist-credentials: false }
+      - uses: ./.github/actions/setup-ffmpeg
+      - if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
+      - run: |
+          export OUT="$GITHUB_WORKSPACE/health-out"; mkdir -p "$OUT"
+          printf '%s' "$CARGO_RUN" > "$RUNNER_TEMP/cargo_run.py"
+          python=python3; [[ "$RUNNER_OS" == Windows ]] && python=python
+          $python -B "$RUNNER_TEMP/cargo_run.py" "rust workspace on $RUNNER_OS" rust --workspace
+      - if: always()
+        run: cat health-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: "result-rust-${{ matrix.os }}", path: health-out }
+
+  targets:
+    name: cargo check for the other targets
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { repository: "${{ env.REPO }}", ref: "${{ needs.resolve.outputs.sha }}", persist-credentials: false }
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -yq gcc-aarch64-linux-gnu libc6-dev-arm64-cross > /dev/null
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-unknown-linux-gnu aarch64-linux-android aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios
+      - run: |
+          mkdir -p health-out; out="$PWD/health-out"
+          tools="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$tools/aarch64-linux-android28-clang" AR_aarch64_linux_android="$tools/llvm-ar"
+          export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+          status=0
+          check() { # folder, target
+            log="$out/$(basename "$1")-$2.txt"
+            if (cd "$1" && cargo check --locked --workspace --all-targets --keep-going --target "$2") > "$log" 2>&1; then
+              echo "### cargo check $1 for $2: ok, $(grep -c '^warning' "$log") warning lines" >> "$out/summary.md"
+            else
+              status=1
+              { echo "### cargo check $1 for $2: FAILED"; echo '```'; grep -E -A6 '^error' "$log" | head -60; echo '```'; } >> "$out/summary.md"
+            fi
+          }
+          for target in aarch64-unknown-linux-gnu aarch64-linux-android aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios; do check rust $target; done
+          check Devkit/android aarch64-linux-android
+          cat "$out/summary.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $status
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: result-targets, path: health-out }
+
+  checks:
+    name: Project scripts
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { repository: "${{ env.REPO }}", ref: "${{ needs.resolve.outputs.sha }}", fetch-depth: 101, persist-credentials: false }
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config > /dev/null
+          rustup toolchain install stable --profile minimal -c rustfmt && rustup default stable
+      - name: Unsafe, bridges, format, whitespace, documents
+        run: |
+          mkdir -p health-out; out="$PWD/health-out"; sum="$out/summary.md"
+          base=$(git rev-list --max-count=101 HEAD | tail -1)
+          echo "Ranged checks cover $(git rev-list --count $base..HEAD) commits since $(git log -1 --format='%h %cs' $base)." >> "$sum"
+          status=0
+          check() { # title, command
+            local log="$out/check.txt"
+            if bash -c "$2" > "$log" 2>&1; then echo "### $1: ok" >> "$sum"; else
+              status=1; { echo "### $1: FAILED"; echo '```'; tail -40 "$log" | cut -c1-300; echo '```'; } >> "$sum"
+            fi
+          }
+          check "No new unsafe code (scripts/unsafe-diff.sh)" "scripts/unsafe-diff.sh $base HEAD"
+          check "Bridge baseline (tools/lint-bridges --ci)" "python3 -B tools/lint-bridges --ci"
+          check "Whitespace in the range (git diff --check)" "git diff --check $base HEAD -- Sources Tests rust Devkit"
+          worse=""
+          for file in $(git diff --name-only --diff-filter=AM $base HEAD -- '*.rs'); do
+            now=$(rustfmt --edition 2024 --config skip_children=true --check "$file" 2>/dev/null | grep -c '^Diff in' || true)
+            (( now )) || continue
+            old="$(dirname "$file")/zz_before.rs"
+            was=0; if git show "$base:$file" > "$old" 2>/dev/null; then was=$(rustfmt --edition 2024 --config skip_children=true --check "$old" 2>/dev/null | grep -c '^Diff in' || true); fi
+            rm -f "$old"
+            (( now > was )) && worse+="$file: $was places before, $now now, last changed by $(git log -1 --format='%h %s' $base..HEAD -- "$file")"$'\n'
+          done
+          { echo "### rustfmt, files that got worse in the range: $(printf '%s' "$worse" | grep -c .)"; printf '```\n%s```\n' "$worse"; } >> "$sum"
+          { echo "### Unsafe inventory (information)"; echo '```'; scripts/unsafe-inventory.sh 2>&1 | head -30; echo '```'; } >> "$sum"
+          exit $status
+      - name: Python tests
+        if: always()
+        run: |
+          out="$PWD/health-out"; sum="$out/summary.md"; bad=0; ran=0; empty=""
+          echo "### Python tests" >> "$sum"
+          for file in $(git ls-files '*test_*.py' | grep -E '(^|/)test_[^/]*\.py$'); do
+            log="$out/py-$(echo "$file" | tr / -).txt"
+            code=0; (cd "$(dirname "$file")" && timeout 600 python3 -B -m unittest -v "$(basename "$file" .py)") > "$log" 2>&1 || code=$?
+            n=$(grep -oE '^Ran [0-9]+ test' "$log" | grep -oE '[0-9]+' || echo 0); ran=$((ran + n))
+            if (( n == 0 && (code == 0 || code == 5) )); then empty+=" $file"; continue; fi
+            (( code == 0 )) && continue
+            code2=0; (cd "$(dirname "$file")" && timeout 600 python3 -B -m unittest "$(basename "$file" .py)") > "$log.again" 2>&1 || code2=$?
+            bad=$((bad + 1))
+            { echo "- \`$file\`: exit $code, rerun exit $code2"; echo '```'; grep -E '^(ERROR|FAIL):|Error:|^FAILED' "$log" | head -20 | cut -c1-300; echo '```'; } >> "$sum"
+          done
+          echo "$ran tests ran, $bad files failed. Without unittest cases:${empty:- none}" >> "$sum"
+          (( bad == 0 && ran > 0 ))
+      - name: loom-check on the templates
+        if: always()
+        run: |
+          out="$PWD/health-out"; sum="$out/summary.md"; status=0
+          (cd rust && cargo build --locked --release -p loom-cli -q) > "$out/loomc-build.txt" 2>&1 || { { echo "### loomc: BUILD FAILED"; echo '```'; tail -30 "$out/loomc-build.txt"; echo '```'; } >> "$sum"; exit 1; }
+          export LOOMC="$PWD/rust/target/release/loomc"
+          for folder in $(git ls-files 'Devkit/Templates/*.loom' | xargs -n1 dirname | sort -u); do
+            if Devkit/loom-check.sh "$folder" > "$out/template.txt" 2>&1; then echo "### loom-check $folder: ok" >> "$sum"; else
+              status=1; { echo "### loom-check $folder: FAILED"; echo '```'; tail -30 "$out/template.txt" | cut -c1-300; echo '```'; } >> "$sum"
+            fi
+          done
+          exit $status
+      - if: always()
+        run: cat health-out/summary.md | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: result-checks, path: health-out }
+
+  swift:
+    name: swift test on ${{ matrix.os }}
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { repository: "${{ env.REPO }}", ref: "${{ needs.resolve.outputs.sha }}", persist-credentials: false }
+      - uses: ./.github/actions/setup-ffmpeg
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with: { swift-version: "6.4.4" }
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with: { swift-version: swift-6.4.4-release, swift-build: 6.4.4-RELEASE }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version && swift --version
+      - if: runner.os != 'Windows'
+        run: bash Scripts/build-rust.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File Scripts\build-rust.ps1
+      - run: |
+          export OUT="$GITHUB_WORKSPACE/health-out"; mkdir -p "$OUT"
+          printf '%s' "$SWIFT_RUN" > "$RUNNER_TEMP/swift_run.py"
+          python=python3; flags=()
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; flags=(-Xlinker /STACK:8388608); fi
+          MSYS2_ARG_CONV_EXCL=/STACK: $python -B "$RUNNER_TEMP/swift_run.py" "swift test (root package) on $RUNNER_OS" "${flags[@]}"
+      - if: always()
+        run: cat health-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: "result-swift-${{ matrix.os }}", path: health-out }
+
+  desktop-tests:
+    name: swift test of LoomDesktop on Linux
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { repository: "${{ env.REPO }}", ref: "${{ needs.resolve.outputs.sha }}", persist-credentials: false }
+      - uses: ./.github/actions/setup-ffmpeg
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with: { swift-version: "6.4.4" }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version && swift --version
+      - run: bash Scripts/build-rust.sh
+      - name: The window library
+        working-directory: Devkit/gpui
+        run: |
+          CARGO_PROFILE_RELEASE_LTO=off cargo rustc --release --locked --lib --crate-type cdylib --features capture -- -C link-arg=-Wl,-soname,libloom_gpui.so > gpui.txt 2>&1 || { tail -40 gpui.txt; exit 1; }
+          echo "LOOM_HOST_LIBRARY=$PWD/target/release" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PWD/target/release" >> "$GITHUB_ENV"
+      - run: |
+          export OUT="$GITHUB_WORKSPACE/health-out"; mkdir -p "$OUT"
+          printf '%s' "$SWIFT_RUN" > "$RUNNER_TEMP/swift_run.py"
+          cd Devkit/desktop && python3 -B "$RUNNER_TEMP/swift_run.py" "swift test (Devkit/desktop) on Linux"
+      - if: always()
+        run: cat health-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: result-desktop-tests, path: health-out }
+
+  desktop-app:
+    name: Devkit crates and LoomDesktop app on ${{ matrix.os }}
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { repository: "${{ env.REPO }}", ref: "${{ needs.resolve.outputs.sha }}", persist-credentials: false }
+      - uses: ./.github/actions/setup-ffmpeg
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq imagemagick libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config x11-apps xdotool xvfb > /dev/null
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with: { swift-version: "6.2.3" }
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with: { swift-version: swift-6.2.3-release, swift-build: 6.2.3-RELEASE }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Cargo tests of gpui and media
+        id: devkit
+        run: |
+          export OUT="$GITHUB_WORKSPACE/health-out"; mkdir -p "$OUT"
+          printf '%s' "$CARGO_RUN" > "$RUNNER_TEMP/cargo_run.py"
+          python=python3; [[ "$RUNNER_OS" == Windows ]] && python=python
+          status=0
+          $python -B "$RUNNER_TEMP/cargo_run.py" "Devkit/gpui on $RUNNER_OS" Devkit/gpui || status=1
+          $python -B "$RUNNER_TEMP/cargo_run.py" "Devkit/media on $RUNNER_OS" Devkit/media --release -- --test-threads=1 || status=1
+          exit $status
+      - name: Package (Swift 6.2.3, as the project's CI)
+        id: package
+        if: always()
+        working-directory: Devkit/desktop
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/health-out"
+          ./package.sh 2>&1 | tee "$GITHUB_WORKSPACE/health-out/package.txt"
+      - name: Draw, click, type and scroll without a window
+        id: shots
+        if: always() && steps.package.outcome == 'success'
+        working-directory: Devkit/desktop/dist
+        run: |
+          mkdir -p shots
+          LoomDesktop/LoomDesktop --shot shots/home.png
+          LoomDesktop/LoomDesktop LoomDesktop/demo/welcome.loom --click 60,220 --click 200,220 --type Loom --scroll 200,500,0,-200 --shot shots/welcome.png
+      - name: Backdrop fallbacks
+        id: backdrop
+        if: always() && steps.package.outcome == 'success'
+        working-directory: Devkit/desktop
+        run: python3 Tests/backdrop/check.py dist/LoomDesktop 2>&1 | tee "$GITHUB_WORKSPACE/health-out/backdrop.txt"
+      - name: Input method edits
+        id: ime
+        if: always() && steps.package.outcome == 'success'
+        working-directory: Devkit/desktop
+        run: python3 Tests/ime/check.py replay dist/LoomDesktop 2>&1 | tee "$GITHUB_WORKSPACE/health-out/ime.txt"
+      - name: Drop files
+        id: drop
+        if: always() && steps.package.outcome == 'success'
+        working-directory: Devkit/desktop
+        run: python3 Tests/drop/check.py dist/LoomDesktop 2>&1 | tee "$GITHUB_WORKSPACE/health-out/drop.txt"
+      - name: Select and copy
+        id: selection
+        if: always() && steps.package.outcome == 'success'
+        working-directory: Devkit/desktop
+        run: python3 Tests/selection/check.py dist/LoomDesktop 2>&1 | tee "$GITHUB_WORKSPACE/health-out/selection.txt"
+      - name: Open a window and press the button on Linux
+        id: window
+        if: always() && steps.package.outcome == 'success' && runner.os == 'Linux'
+        working-directory: Devkit/desktop/dist
+        run: |
+          mkdir -p shots
+          xvfb-run -a -s '-screen 0 1280x1024x24' bash -e <<'SCRIPT'
+          LoomDesktop/LoomDesktop LoomDesktop/demo/welcome.loom &
+          app=$!
+          window=$(timeout 60 xdotool search --sync --onlyvisible --name 'Loom on GPUI' | head -1)
+          sleep 3
+          import -window root shots/window.png
+          xdotool mousemove --window "$window" 60 220 click 1
+          sleep 1
+          import -window root shots/window-pressed.png
+          kill -0 "$app"
+          kill "$app"
+          SCRIPT
+          status=0
+          compare -metric AE shots/window.png shots/window-pressed.png null: || status=$?
+          test "$status" -eq 1
+      - name: Open a window on Windows
+        id: windows-window
+        if: always() && steps.package.outcome == 'success' && runner.os == 'Windows'
+        shell: pwsh
+        working-directory: Devkit/desktop/dist
+        run: |
+          $app = Start-Process LoomDesktop/LoomDesktop.exe -ArgumentList 'LoomDesktop/demo/welcome.loom' -PassThru
+          Start-Sleep 10
+          if ($app.HasExited) { throw "LoomDesktop exited with $($app.ExitCode)" }
+          Stop-Process $app
+      - name: Summary
+        if: always()
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          mkdir -p health-out; sum=health-out/summary.md
+          { echo "### App steps on $RUNNER_OS"
+            for id in devkit package shots backdrop ime drop selection window windows-window; do
+              outcome=$(jq -r --arg id "$id" '.[$id].outcome // "not run"' <<<"$STEPS" | tr -d '\r'); echo "- $id: $outcome"
+              if [[ "$outcome" == failure && -f health-out/$id.txt ]]; then echo '```'; grep -iE 'error|fail|assert|Traceback' health-out/$id.txt | head -20 | cut -c1-300; echo '```'; fi
+            done; } >> $sum
+          cat $sum >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: "result-app-${{ matrix.os }}", path: health-out }
+
+  report:
+    name: Report
+    if: always()
+    needs: [resolve, rust, targets, checks, swift, desktop-tests, desktop-app]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: "result-*" }
+      - env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          { echo "# Health of $REPO@$SHA"
+            jq -r 'to_entries[] | "- \(.key): \(.value.result)"' <<<"$NEEDS"
+            for name in rust-ubuntu-24.04 rust-windows-latest targets checks swift-ubuntu-24.04 swift-windows-2022 desktop-tests app-ubuntu-24.04 app-windows-latest; do
+              printf '\n## %s\n' "$name"
+              cat "result-$name/summary.md" 2>/dev/null || echo "NO SUMMARY: the job did not get far enough to report, read its log."
+            done; } > report.md
+          cat report.md
+          head -c 1000000 report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: report, path: report.md }
