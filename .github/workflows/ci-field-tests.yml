@@ -1,0 +1,252 @@
+name: Field tests
+
+on:
+  push:
+    branches: [ci-field-tests]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: 73da7456bf5bb9841a1d2418458585cb7683bd54
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 1
+
+jobs:
+  rust:
+    name: Rust on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
+      - name: The named tests ran and passed
+        working-directory: rust
+        run: |
+          cargo test --locked -p loom-runtime --lib controls:: 2>&1 | tee runtime.txt | grep -E "^error|^test result|FAILED" || true
+          for name in return_submits_and_backspace_removes_only_an_empty_field line_breaks_require_tall_nonsecure_plain_fields overlapping_deletion_preserves_suffix_and_undo_direction duplicate_and_nested_deletions_shift_composition_once limits::tests::only_more_than_limit limits::tests::last_typed_characters_go_tail_stays limits::tests::cut_whole_characters limits::tests::longer_document_stays_but_cannot_grow limits::tests::wait_for_composition_before_reading_caret; do
+            grep -E "^test .*$name \.\.\. ok" runtime.txt
+          done
+          cargo test --locked -p loom-bridge --lib page::interaction:: 2>&1 | tee bridge.txt | grep -E "^error|^test result|FAILED|panicked" -A6 || true
+          for name in only_more_characters_than_the_limit_are_too_many typing_past_the_limit_cuts_what_was_typed_and_keeps_the_text_after_the_caret nothing_is_cut_while_an_input_method_composes; do
+            grep -E "^test .*::$name \.\.\. ok" bridge.txt
+          done
+      - name: The whole bridge crate, with and without the change
+        working-directory: rust
+        run: |
+          cargo test --locked --no-fail-fast -p loom-bridge > after.txt 2>&1 || true
+          git checkout "$BASE" -- bridge
+          cargo test --locked --no-fail-fast -p loom-bridge > before.txt 2>&1 || true
+          for tree in before after; do
+            echo "== $tree"; grep -E "^test result|^error" $tree.txt
+            grep -E "^test .* \.\.\. " $tree.txt | tr -d '\r' | sed -E 's/ \.\.\. ok.*/ ok/; s/ \.\.\. FAILED.*/ FAILED/; s/ \.\.\. ignored.*/ ignored/' | sort > $tree.names
+            grep FAILED $tree.names || true
+            test "$(grep -c ' ok$' $tree.names)" -gt 100
+          done
+          diff before.names after.names > changes.txt || true
+          cat changes.txt
+          test "$(grep -c '^[<>]' changes.txt)" -eq 3
+          test "$(grep -cE '^> test .* ok$' changes.txt)" -eq 3
+
+  checks:
+    name: Format, clippy, bridges, unsafe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - name: Format
+        run: |
+          file=rust/bridge/src/page/interaction.rs
+          cp $file "$RUNNER_TEMP/after.rs"; git show "$BASE:$file" > "$RUNNER_TEMP/before.rs"
+          for tree in before after; do echo "$tree: $(rustfmt --edition 2024 --check "$RUNNER_TEMP/$tree.rs" 2>/dev/null | grep -c '^Diff in' || true) places that rustfmt would change"; done | tee "$RUNNER_TEMP/format.txt"; test "$(sed 's/.*: //' "$RUNNER_TEMP/format.txt" | sort -u | wc -l)" -eq 1
+      - run: git diff --check "$BASE" HEAD -- Sources Tests rust && scripts/unsafe-diff.sh "$BASE" HEAD
+      - run: python3 -B tools/lint-bridges --ci && python3 -B tools/test_lint_bridges.py
+      - name: Swift lines
+        run: git diff --stat "$BASE" HEAD -- Sources Tests rust && git diff --shortstat "$BASE" HEAD -- '*.swift'
+      - name: Clippy reports nothing new
+        working-directory: rust
+        run: |
+          list() { cargo clippy --locked -p loom-bridge --all-targets --message-format short 2>&1 | tee raw.txt | grep -E '^bridge.*(warning|error)' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort | uniq -c || true; }
+          list > after.txt; tail -3 raw.txt
+          git checkout "$BASE" -- bridge; touch bridge/src/lib.rs; list > before.txt; tail -3 raw.txt
+          wc -l before.txt after.txt; test -s before.txt; grep -E "error" before.txt | head || true
+          diff before.txt after.txt
+
+  broken:
+    name: Broken rules fail the added tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - working-directory: rust
+        run: |
+          cat > "$RUNNER_TEMP/break.py" <<'PY'
+          import pathlib, subprocess, sys
+          many = "only_more_characters_than_the_limit_are_too_many"
+          cut = "typing_past_the_limit_cuts_what_was_typed_and_keeps_the_text_after_the_caret"
+          wait = "nothing_is_cut_while_an_input_method_composes"
+          field, typing, page = "runtime/src/controls/field.rs", "runtime/src/controls/typing.rs", "runtime/src/page.rs"
+          rules = [
+              ("the page does not read .limit", page, "let limit = value(64).and_then(|v| values.integer(v)).unwrap_or(0).max(0) as usize;", "let limit = 0;", [many, cut, wait]),
+              ("one character too many", field, "self.limit.saturating_sub(head.len() + tail.len())", "(self.limit + 1).saturating_sub(head.len() + tail.len())", [many, cut, wait]),
+              ("the text after the caret is not counted", field, "self.limit.saturating_sub(head.len() + tail.len())", "self.limit.saturating_sub(head.len())", [cut]),
+              ("code points count as characters", field, "if count(chars, &joined)? <= self.limit", "if joined.chars().count() <= self.limit", [cut]),
+              ("a finished composition is not cut", field, "if self.limit == 0 && self.allow.is_empty()", "if self.limit < 1000 && self.allow.is_empty()", [wait]),
+              ("a composition is cut at once", typing, "edit.mark(text, Some(start..end));", "edit.mark(&text[..text.len().min(4)], Some(start.min(4)..end.min(4)));", [wait]),
+          ]
+          def run():
+              out = subprocess.run(["cargo", "test", "--locked", "-p", "loom-bridge", "--lib", "page::interaction::"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+              tests = [line for line in out.splitlines() if line.startswith("test ") and " ... " in line]
+              return out, [t for t in tests if t.endswith("FAILED")], [t for t in tests if t.endswith("ok")]
+          out, failed, passed = run()
+          print("unbroken:", len(passed), "passed,", len(failed), "failed")
+          assert all(any(name in t for t in passed) for name in [many, cut, wait]), out[-5000:]
+          bad = False
+          for title, file, old, new, names in rules:
+              path = pathlib.Path(file)
+              whole = path.read_text()
+              assert whole.count(old) == 1, (title, whole.count(old))
+              path.write_text(whole.replace(old, new))
+              out, failed, passed = run()
+              path.write_text(whole)
+              print("\n== " + title, *failed, sep="\n")
+              for name in names:
+                  hit = any(name in t for t in failed)
+                  print("caught by", name + ":", hit)
+                  if not hit: bad = True
+              if not failed: print(out[-3000:])
+          sys.exit(bad)
+          PY
+          python3 "$RUNNER_TEMP/break.py"
+
+  probe:
+    name: A line break in a tall search
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - working-directory: rust
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          path = pathlib.Path("bridge/src/page/interaction.rs")
+          whole = path.read_text()
+          anchor = "    #[test]\n    fn nothing_is_cut_while_an_input_method_composes() {\n"
+          assert whole.count(anchor) == 1
+          path.write_text(whole.replace(anchor, '''    #[test]
+              fn probe_line_break() {
+                  use loom_runtime::controls::keyboard::SHIFT;
+                  install_field_host();
+                  for (kind, options) in [("TextField", ""), ("TextField", ".lineLimit(1)"), ("TextField", ".lineLimit(2)"), ("TextField", ".lineLimit(2).secure()"), ("SearchField", ""), ("SearchField", ".lineLimit(2)")] {
+                      let id = hosted(&format!("state own = \\"a\\"\\n{kind}(\\"Find\\", text: $own){options}.frame(width: 180, height: 80)"));
+                      type_field(id, Typed::Focus(Some(0), None));
+                      type_field(id, Typed::Select([1, 1]));
+                      let answer = type_field(id, Typed::Key { code: 36, letter: None, flags: SHIFT });
+                      println!("PROBE {kind}{options}: shift+return answers {answer}, text is {:?}", shown_edit(id));
+                      crate::free(id);
+                  }
+                  for options in [""] {
+                      let id = open(&format!("state own = \\"abcdef\\"\\nTextField(\\"PIN\\", text: $own).limit(3){options}"));
+                      type_field(id, Typed::Focus(Some(0), None));
+                      let before = shown_edit(id);
+                      type_field(id, Typed::Select([0, before.1]));
+                      type_field(id, Typed::Text("abcdef"));
+                      println!("PROBE limit 3, document abcdef{options}: before {before:?}, all replaced by abcdef: {:?}", shown_edit(id));
+                      crate::free(id);
+                  }
+              }
+
+          ''' + anchor))
+          PY
+          cargo test --locked -p loom-bridge --lib probe_line_break -- --nocapture 2>&1 | tail -30
+
+  swift:
+    name: Swift on ${{ matrix.os }}, ${{ matrix.tree }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        tree: [change]
+        include:
+          - os: ubuntu-24.04
+            tree: base
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - name: The Swift files from before
+        if: matrix.tree == 'base'
+        run: git checkout "$BASE" -- Sources Tests rust && git diff --stat "$BASE" -- Sources Tests rust
+      - name: Import Swift signing keys for Swiftly
+        if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.4.4'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version && swift --version
+      - name: The Rust library
+        if: runner.os != 'Windows'
+        run: bash Scripts/build-rust.sh
+      - name: The Rust library on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File Scripts\build-rust.ps1
+      - name: Tests
+        run: |
+          flags=()
+          [[ "$RUNNER_OS" == Windows ]] && flags=(-Xlinker /STACK:8388608)
+          for try in 1 2 3; do
+            built=0
+            MSYS2_ARG_CONV_EXCL=/STACK: swift build --build-tests "${flags[@]}" > build.txt 2>&1 || built=$?
+            echo "build $try: exit $built"; grep -E "error" build.txt | cut -c1-300 | head -20 || true
+            (( built == 0 )) && break
+            grep -q "bundle failed" build.txt || exit 1
+          done
+          status=0
+          MSYS2_ARG_CONV_EXCL=/STACK: swift test "${flags[@]}" --filter 'FieldStepTests|TextDeletionUnionTests|FieldLimitTests|FieldEditModelTests|LoomTextEditTests|TextLimitGraphemePrefixTests|WordsWithoutSpacesTests|FieldCommandTests|HostedFieldEditingTests|TextFieldRulesTests|SecretFieldPortableTests' > tests.txt 2>&1 || status=$?
+          grep -E "error:|fatal|Executed" tests.txt | cut -c1-400 | head -60 || true
+          moved='testReturnSubmitsAndBackspaceRemovesOnlyAnEmptyField|testOnlyMoreCharactersThanTheLimitAreTooMany|testTheLastTypedCharactersGoAndTheTextAfterTheCaretStays|testACharacterIsCutAsAWhole'
+          grep -E "FieldStepTests[. ]test.* passed" tests.txt
+          count=$(grep -cE "($moved)\]?' passed" tests.txt || true)
+          expected=0; [[ "${{ matrix.tree }}" == base ]] && expected=4
+          echo "moved tests that ran in Swift: $count, expected $expected"
+          for name in testOverlapPreservesSuffixAndUndoDirection testDuplicateAndNestedSpansShiftCompositionOnce testALineBreakIsAddedOnlyToATallFieldThatIsNotSecure testALongerTextOfTheDocumentStaysButDoesNotGrow testNothingIsCutWhileAnInputMethodComposes; do grep -E "$name\]?' passed" tests.txt; done
+          (( status == 0 )) || tail -60 tests.txt
+          test "$count" -eq "$expected"
+          exit $status
