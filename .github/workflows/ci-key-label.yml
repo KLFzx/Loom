@@ -1,0 +1,114 @@
+name: Key labels
+
+on:
+  push:
+    branches: [ci-key-label]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: 88018d17d3a631c8e689364a5a033de07af44a0e
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  rust:
+    name: ${{ matrix.tree }}, ${{ matrix.part.name }}, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        tree: [before, after]
+        part:
+          - { name: small, args: "-p loom-strings -p loom-compiler" }
+          - { name: runtime, args: "-p loom-runtime" }
+          - { name: bridge, args: "-p loom-bridge" }
+          - { name: bridge-language-server, args: "-p loom-bridge --features language-server" }
+          - { name: tools, args: "-p loom-tools" }
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 20, persist-credentials: false }
+      - name: The files from before, with the new tests
+        if: matrix.tree == 'before'
+        run: |
+          git checkout "$BASE" -- rust
+          git rm -q --cached rust/strings/src/key_labels.rs && rm rust/strings/src/key_labels.rs
+          git checkout HEAD -- rust/bridge/src/compiler.rs rust/compiler/tests/key_labels.rs
+          git diff --stat "$BASE" -- rust
+      - name: Libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -V
+      - name: Tests
+        working-directory: rust
+        run: |
+          out="$GITHUB_WORKSPACE/results"; mkdir "$out"
+          RUST_MIN_STACK=67108864 cargo test --locked --no-fail-fast ${{ matrix.part.args }} > "$out/log.txt" 2>&1 || true
+          grep -E "^error" "$out/log.txt" | head -20 || true
+          grep -A8 "panicked at" "$out/log.txt" | cut -c1-300 | head -80 || true
+          awk '/^test result/{p+=$4;f+=$6} END{print p" passed, "f" failed"}' "$out/log.txt"
+          grep -E "^test .* \.\.\. " "$out/log.txt" | tr -d '\r' | sed -E 's/ \.\.\. ok.*/ ok/; s/ \.\.\. FAILED.*/ FAILED/; s/ \.\.\. ignored.*/ ignored/' | sort > "$out/names.txt"
+          grep -E "FAILED|names_keys_like|does_not_name_its_keys|keys::tests" "$out/names.txt" || true
+          test "$(grep -c ' ok$' "$out/names.txt")" -gt 100
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.tree }}-${{ matrix.part.name }}-${{ matrix.os }}
+          path: results
+
+  compare:
+    name: Before against after
+    needs: rust
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: |
+          for after in after-*; do
+            before="before-${after#after-}"
+            echo "== ${after#after-}"
+            for tree in $before $after; do awk -v t=$tree '/^test result/{p+=$4;f+=$6} END{print t": "p" passed, "f" failed"}' $tree/log.txt; done
+            diff $before/names.txt $after/names.txt || true
+          done
+
+  checks:
+    name: Format, clippy, bridges, unsafe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 20, persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable && rustc -V
+      - run: git diff --check "$BASE" HEAD -- rust && scripts/unsafe-diff.sh "$BASE" HEAD
+      - run: python3 -B tools/lint-bridges --ci && python3 -B tools/test_lint_bridges.py
+      - name: Format
+        run: |
+          for file in $(git diff --name-only "$BASE" HEAD -- 'rust/*.rs'); do
+            crate=$(cut -d/ -f1-2 <<< "$file"); config=(); [ -f "$crate/rustfmt.toml" ] && config=(--config-path "$crate/rustfmt.toml")
+            count() { rustfmt --edition 2024 "${config[@]}" --check < "$1" 2>/dev/null | grep -c '^Diff in' || true; }
+            git show "$BASE:$file" > "$RUNNER_TEMP/before.rs" 2>/dev/null || : > "$RUNNER_TEMP/before.rs"
+            echo "$file: $(count "$RUNNER_TEMP/before.rs") before, $(count "$file") after"
+          done
+      - name: Clippy
+        working-directory: rust
+        run: |
+          list() { cargo clippy --locked -p loom-strings -p loom-compiler -p loom-runtime -p loom-bridge --all-targets --message-format short 2>&1 | grep -E '^(strings|compiler|bridge|runtime)/.*(warning|error)' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort | uniq -c || true; }
+          list > after.txt
+          git checkout "$BASE" -- strings compiler bridge runtime; git rm -qf strings/src/key_labels.rs compiler/tests/key_labels.rs
+          touch strings/src/lib.rs; list > before.txt
+          wc -l before.txt after.txt; test -s before.txt
+          diff before.txt after.txt && echo "nothing new"
