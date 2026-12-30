@@ -3131,6 +3131,90 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn review_a_tab_and_a_focus_carry_no_allowance_to_the_next_field() {
+        install_field_host();
+        for tab in [false, true] {
+            let id = open("state a = \"abcdef\"\nstate b = \"xyz\"\nVStack { TextField(\"A\", text: $a).limit(3).frame(width: 100, height: 30)\nTextField(\"B\", text: $b).limit(3).frame(width: 100, height: 30) }");
+            let texts = || crate::with_page_snapshot(id, |s| [0, 1].map(|at| s.session.values().text(s.session.state()[at]).unwrap().to_owned())).unwrap();
+            send_to_field(id, &[Input::Int(5), Input::Bool(true)]);
+            type_field(id, Typed::Select([0, 6]));
+            type_field(id, Typed::Text("uvwxyz1"));
+            assert_eq!(texts(), ["uvwxyz", "xyz"]);
+            if tab {
+                send_to_field(id, &[Input::Int(5), Input::Bool(true)]);
+            } else {
+                type_field(id, Typed::Focus(Some(1), None));
+            }
+            type_field(id, Typed::Select([0, 3]));
+            type_field(id, Typed::Text("123456789"));
+            assert_eq!(texts(), ["uvwxyz", "123"], "tab {tab}");
+            send_to_field(id, &[Input::Int(5), Input::Bool(false)]);
+            type_field(id, Typed::Select([0, 6]));
+            type_field(id, Typed::Text("ABCDEFGH"));
+            assert_eq!(texts(), ["ABCDEF", "123"], "tab {tab}");
+            assert!(crate::free(id));
+        }
+    }
+
+    #[test]
+    fn review_other_kinds_and_a_missing_limit() {
+        install_field_host();
+        let all = [Typed::Select([0, 99]), Typed::Text("uvwxyz12")];
+        assert_eq!(typed_over("abcdef", "", &all).0, "uvwxyz12");
+        assert_eq!(typed_over("abcdef", ".limit(0)", &all).0, "uvwxyz12");
+        assert_eq!(typed_over("abcdef", ".limit(3).allow(\"[0-9]\")", &[Typed::Select([0, 99]), Typed::Paste("12345678")]).0, "123456");
+        let mut found = Vec::new();
+        for field in ["SearchField(\"F\", text: $own).limit(3)", "TokenField(\"F\", text: $own, tokens: []).limit(3)", "TextField(\"F\", text: $own).secure().limit(3)"] {
+            let id = hosted(&format!("state own = \"abcdef\"\n{field}.frame(width: 180, height: 40)"));
+            type_field(id, Typed::Focus(Some(0), None));
+            type_field(id, Typed::Select([0, 6]));
+            type_field(id, Typed::Text("uvwxyz12"));
+            found.push(held_text(id));
+            assert!(crate::free(id));
+        }
+        assert_eq!(found, ["uvwxyz"; 3]);
+    }
+
+    #[test]
+    fn review_a_private_field_has_no_allowance() {
+        install_field_host();
+        let id = open("TextField(\"Word\").secretField(\"held\").limit(3).frame(width: 200, height: 40)");
+        crate::page::queries::query(id, &[Input::Text("secretField"), Input::Text("held"), Input::Text("abcdef")]).unwrap();
+        type_field(id, Typed::Focus(Some(0), None));
+        type_field(id, Typed::Select([0, 6]));
+        type_field(id, Typed::Text("uvwxyz"));
+        assert_eq!(held_text(id), "uvw");
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn review_print_a_composition_in_steps_and_a_cancelled_one() {
+        let mark = |text: &'static str| Typed::Marked { text, start: text.len(), end: text.len() };
+        let steps = typed_over("abcdef", ".limit(3)", &[Typed::Select([0, 6]), mark("u"), mark("uvwx"), mark("uvwxyz1"), Typed::Unmark]);
+        println!("REVIEW steps {steps:?}");
+        let escape = Typed::Key { code: 53, letter: None, flags: 0 };
+        println!("REVIEW cancelled {:?}", typed_over("abcdef", ".limit(3)", &[Typed::Select([0, 6]), mark("u"), mark("uvwx"), escape]));
+        println!("REVIEW at once {:?}", typed_over("abcdef", ".limit(3)", &[Typed::Select([0, 6]), mark("uvwx"), Typed::Text("uvwxy")]));
+        println!("REVIEW in the middle {:?}", typed_over("abcdef", ".limit(3)", &[Typed::Select([2, 2]), mark("u"), mark("uv"), Typed::Unmark]));
+        println!("REVIEW joined emoji {:?}", typed_over("👩‍👩‍👧be\u{301}", ".limit(1)", &[Typed::Select([8, 9]), Typed::Text("\u{200d}👧x")]));
+    }
+
+    #[test]
+    fn review_print_the_time_of_a_long_text() {
+        for (name, letter) in [("ascii", "a"), ("accents", "é"), ("emoji", "👩‍👩‍👧")] {
+            let id = open(&format!("state own = \"{}\"\nTextField(\"Name\", text: $own).limit(3)", letter.repeat(20_000)));
+            type_field(id, Typed::Focus(Some(0), None));
+            let time = |input: Typed<'_>| {
+                let start = std::time::Instant::now();
+                for _ in 0..20 { type_field(id, input); }
+                start.elapsed().as_secs_f64() * 50.
+            };
+            println!("REVIEW {name}: select {:.3} ms, letter {:.3} ms", time(Typed::Select([5, 5])), time(Typed::Text("b")));
+            assert!(crate::free(id));
+        }
+    }
+
+    #[test]
     fn only_a_tall_text_field_takes_a_line_break() {
         use loom_runtime::controls::keyboard::SHIFT;
         install_field_host();

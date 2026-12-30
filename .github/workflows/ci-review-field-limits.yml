@@ -1,0 +1,28 @@
+name: Review of field limits
+on:
+  push:
+    branches: [ci-review-field-limits]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  page:
+    name: Page tests, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 5, persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - working-directory: rust
+        run: |
+          cargo test --locked -p loom-bridge --lib page:: > out.txt 2>&1 || true
+          grep -E "FAILED|^error|^test result|panicked|left:|right:|^test .*review_" out.txt | cut -c1-300
+          grep -q "^test result: ok" out.txt
