@@ -1,0 +1,27 @@
+name: Time zone test
+
+# Scout run: why one Windows test fails. Never part of a contribution.
+on:
+  push:
+    branches: [ci-failing-time]
+
+permissions:
+  contents: read
+
+jobs:
+  time:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false }
+      - shell: pwsh
+        continue-on-error: true
+        run: |
+          reg query HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation
+          tzutil /g
+      - shell: bash
+        run: |
+          sed -i 's/    assert!(answer.status.success());/    assert!(answer.status.success(), "{:?} {}", answer.status, String::from_utf8_lossy(\&answer.stderr));/' rust/tools/tests/formats.rs
+          rustup toolchain install stable --profile minimal && rustup default stable
+          cd rust && cargo test --locked -p loom-tools --test formats a_page_shows_the_time_of_the_computer
