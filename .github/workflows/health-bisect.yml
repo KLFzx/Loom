@@ -1,0 +1,43 @@
+name: Health bisect
+
+on:
+  push:
+    branches: [ci-health-bisect]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  at:
+    name: ${{ matrix.at }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        at: [c4bccc1ba9d550d56795703d379b447f7080a085, 357522744db52e45c1a50daeaa60f91e248a1a31, 4d030e5bce27ff137bbb41b0ca1b820b13796c24, 935ebe2199f1dfaf9da868a8b491374d46562bf4, d62443f7798810de6e18c6cc257d88e460070392, b0a0b95c0821ff091642ee0cea066d0a868b7b48, 59c4e22b4ab3fbb4e657da54d22ef85983db4569, c5bac0cfc2309718edd8efd3188b8ea10b0922ab]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { repository: TelegramMessenger/Loom, ref: "${{ matrix.at }}", persist-credentials: false }
+      - run: |
+          git log -1 --format='AT %H %cI %s'
+          sudo apt-get update -q && sudo apt-get install -yq ffmpeg libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with: { swift-version: "6.4.4" }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && bash Scripts/build-rust.sh
+      - run: |
+          for try in 1 2 3; do swift build --build-tests > build.txt 2>&1 && break; grep -E 'error|bundle failed' build.txt | cut -c1-300 | head -20; [ $try = 3 ] && exit 1; grep -q 'bundle failed' build.txt || exit 1; done
+          : > tests.txt
+          for classes in 'CRLFSplit|CallMemory|ExpressionLanguage|ImageNameLayout|LanguageServerProgram|LayoutOptimization|LayoutSession|LayoutWorkCount|ListDiffFuzz|StringBuiltin|Profiler' 'GlassGroupJoining|LazyRowWindow|NativeControlFactory|PopoverPlacement|PortableFollowMotion|PortableLayerOwners|PortableLayer|PortableListMembers|PortableLoomView' 'PortableMinimalReveal|PortableModalPopoverMorph|PortablePresentationHost|PortableRowMotion|PortableSlotMotion|PortableViewPicture|ShakeWhole|TextBackend' 'PortableMenu'; do
+            timeout 900 swift test --skip-build --filter "\.($classes)Tests/" >> tests.txt 2>&1 || echo "PART exit $?"
+          done
+          grep -oE "^Test Case '[^']+' (passed|failed)" tests.txt | sed -E "s/^Test Case '([^']+)' (.*)/\2 \1/" > names
+          echo "COUNT passed $(grep -c '^passed' names) failed $(grep -c '^failed' names)"
+          sed -n 's/^failed /FAIL /p' names
+          sed -n 's/^passed /PASS /p' names
