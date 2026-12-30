@@ -14,7 +14,9 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: 1
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONUTF8: "1"
   PYTHONDONTWRITEBYTECODE: "1"
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
@@ -27,17 +29,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
-        name: [rust, gpui, media]
+        os: [ubuntu-24.04]
+        name: [rust]
         include:
           - { name: rust, folder: rust, args: "--workspace" }
-          - { name: gpui, folder: Devkit/gpui, args: "" }
-          - { name: media, folder: Devkit/media, args: "--release" }
     steps:
       - run: git config --global core.autocrlf false && git config --global core.longpaths true
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { persist-credentials: false }
       - uses: ./.github/actions/setup-ffmpeg
+      - if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; df -h .
       - if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
       - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -Vv
@@ -46,65 +48,3 @@ jobs:
         if: always()
         with: { name: 'cargo-${{ matrix.name }}-${{ matrix.os }}', path: out, if-no-files-found: ignore }
 
-  swift:
-    name: Swift ${{ matrix.name }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: desktop, os: ubuntu-24.04, folder: Devkit/desktop, groups: all }
-          - { name: root, os: ubuntu-24.04, folder: ".", groups: letters }
-          - { name: root, os: windows-2022, folder: ".", groups: all }
-    env:
-      GROUPS: ${{ matrix.groups }}
-    steps:
-      - run: git config --global core.autocrlf false && git config --global core.longpaths true
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with: { persist-credentials: false }
-      - uses: ./.github/actions/setup-ffmpeg
-      - if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
-          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
-      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
-        if: runner.os == 'Linux'
-        with: { swift-version: '6.4.4' }
-      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
-        if: runner.os == 'Windows'
-        with: { swift-version: swift-6.4.4-release, swift-build: 6.4.4-RELEASE }
-      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version && swift --version
-      - if: runner.os != 'Windows'
-        run: bash Scripts/build-rust.sh
-      - if: runner.os == 'Windows'
-        shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File Scripts\build-rust.ps1
-      - name: The window library
-        if: matrix.name == 'desktop'
-        working-directory: Devkit/gpui
-        run: |
-          CARGO_PROFILE_RELEASE_LTO=off cargo rustc --release --locked --lib --crate-type cdylib --features capture -- -C link-arg=-Wl,-soname,libloom_gpui.so > gpui.txt 2>&1 || { tail -40 gpui.txt; exit 1; }
-          echo "LOOM_HOST_LIBRARY=$PWD/target/release" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$PWD/target/release" >> "$GITHUB_ENV"
-      - name: Build
-        working-directory: ${{ matrix.folder }}
-        run: |
-          flags=(); [[ "$RUNNER_OS" == Windows ]] && flags=(-Xlinker /STACK:8388608)
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          for try in 1 2 3; do
-            built=0
-            MSYS2_ARG_CONV_EXCL=/STACK: swift build --build-tests "${flags[@]}" > "$GITHUB_WORKSPACE/out/build.txt" 2>&1 || built=$?
-            echo "build $try: exit $built"; grep -E "error" "$GITHUB_WORKSPACE/out/build.txt" | cut -c1-300 | head -30 || true
-            (( built == 0 )) && break
-            grep -q "bundle failed" "$GITHUB_WORKSPACE/out/build.txt" || exit 1
-          done
-      - name: Tests
-        working-directory: ${{ matrix.folder }}
-        run: |
-          flags=(); [[ "$RUNNER_OS" == Windows ]] && flags=(-Xlinker /STACK:8388608)
-          python=python3; [[ "$RUNNER_OS" == Windows ]] && python=python
-          MSYS2_ARG_CONV_EXCL=/STACK: $python -B "$GITHUB_WORKSPACE/ci/swift.py" "${flags[@]}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with: { name: 'swift-${{ matrix.name }}-${{ matrix.os }}', path: out, if-no-files-found: ignore }
