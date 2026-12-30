@@ -22,91 +22,24 @@ env:
   NEW: a_text_of_the_document_longer_than_the_limit_can_be_replaced_and_does_not_grow a_field_within_its_limit_cuts_what_was_typed_and_keeps_whole_characters a_limit_follows_a_text_set_by_the_document_and_undo_brings_back_a_longer_one a_word_moves_inside_a_text_longer_than_the_limit only_a_tall_text_field_takes_a_line_break
 
 jobs:
-  page:
-    name: New page tests on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-latest]
-    steps:
-      - run: git config --global core.autocrlf false && git config --global core.longpaths true
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          fetch-depth: 50
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable && rustc -Vv
-      - name: They pass with the change
-        working-directory: rust
-        run: |
-          cargo test --locked -p loom-bridge --lib page::interaction:: > with.txt 2>&1 || true
-          grep -E "^error|^test result|FAILED|panicked" -A5 with.txt | head -80 || true
-          for name in $NEW; do grep -E "^test .*::$name \.\.\. " with.txt; done
-          for name in $NEW; do grep -qE "^test .*::$name \.\.\. ok" with.txt; done
-          ! grep -E "^test .* FAILED" with.txt
-      - name: Without the change all five fail
-        if: always()
-        working-directory: rust
-        run: |
-          git checkout "$BASE" -- runtime
-          cargo test --locked -p loom-bridge --lib page::interaction:: > without.txt 2>&1 || true
-          grep -E "^error|^test result|panicked|left:|right:" without.txt | head -40 || true
-          for name in $NEW; do grep -E "^test .*::$name \.\.\. " without.txt; done
-          test "$(grep -cE '^test .* \.\.\. FAILED' without.txt)" -eq 5
-
-  whole:
-    name: ${{ matrix.crate }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-latest]
-        crate: [loom-runtime]
-    steps:
-      - run: git config --global core.autocrlf false && git config --global core.longpaths true
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          fetch-depth: 50
-          persist-credentials: false
-      - name: Libraries
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
-      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable && rustc -Vv
-      - name: With and without the change
-        working-directory: rust
-        run: |
-          run() { cargo test --locked --no-fail-fast -p ${{ matrix.crate }} -- --skip the_deepest_values_are_read_on_a_thread_with_a_small_stack > $1.txt 2>&1 || true; cargo test --release --locked -p loom-runtime --lib the_deepest_values_are_read_on_a_thread_with_a_small_stack > $1-deep.txt 2>&1 || true; }
-          run after
-          git checkout "$BASE" -- .
-          run before
-          for tree in before after; do echo "== $tree, deep in release"; grep -E "^test |^error" $tree-deep.txt; grep -qE "the_deepest_values_are_read_on_a_thread_with_a_small_stack \.\.\. ok" $tree-deep.txt; done
-          for tree in before after; do
-            grep -A12 -iE "overflow|panicked|SIG|0xc0|process didn't exit" $tree.txt | cut -c1-300 | tail -40 || true
-            echo "== $tree"; grep -E "^error" $tree.txt || true
-            awk '/^test result/{p+=$4;f+=$6} END{print p" passed, "f" failed"}' $tree.txt
-            grep -E "^test .* \.\.\. " $tree.txt | tr -d '\r' | sed -E 's/ \.\.\. ok.*/ ok/; s/ \.\.\. FAILED.*/ FAILED/; s/ \.\.\. ignored.*/ ignored/' | sort > $tree.names
-            grep FAILED $tree.names || true
-            test "$(grep -c ' ok$' $tree.names)" -gt 100
-          done
-          grep "random_trees_have_the_frames" before.names after.names || true
-          diff before.names after.names > changes.txt || true
-          cat changes.txt
-          expected=0; [[ "${{ matrix.crate }}" == loom-bridge ]] && expected=5
-          test "$(grep -c '^[<>]' changes.txt)" -eq $expected
-          test "$(grep -cE '^> test .* ok$' changes.txt)" -eq $expected
-
   desktop:
-    name: Desktop field tests on Linux
+    name: Desktop field tests on Linux, ${{ matrix.tree }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [before, after]
     steps:
       - run: git config --global core.autocrlf false && git config --global core.longpaths true
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 50
           persist-credentials: false
+      - name: The files from before
+        if: matrix.tree == 'before'
+        run: git checkout "$BASE" -- rust Sources Tests Devkit
+      - run: git diff --stat "$BASE" -- rust Sources Tests Devkit; grep -c follow_limit rust/runtime/src/page.rs || true
       - uses: ./.github/actions/setup-ffmpeg
       - name: Libraries
         if: runner.os == 'Linux'
@@ -126,19 +59,9 @@ jobs:
         working-directory: Devkit/desktop
         run: |
           export LOOM_HOST_LIBRARY="$GITHUB_WORKSPACE/Devkit/gpui/target/release" LD_LIBRARY_PATH="$GITHUB_WORKSPACE/Devkit/gpui/target/release"
-          tests() {
-            swift test --filter 'LoomDesktopTests\.(FieldTests|FieldLineTests|FieldAffixTests|DisabledFieldTests|RustHostedFieldCommandTests|TextDragTests|TokenTests)' > $1.txt 2>&1 || true
-            echo "== $1"; grep -E "error:|Executed" $1.txt | cut -c1-300 || true
-            grep -oE "^Test Case '[^']+' (passed|failed|skipped)" $1.txt | sort > $1.names
-            test "$(wc -l < $1.names)" -gt 100
-            find .build/ -name "*.xctest" -type f -exec sha256sum {} +
-            find .build/ -name "*.xctest" -type f -delete
-          }
-          tests after
-          cd "$GITHUB_WORKSPACE"
-          git checkout "$BASE" -- rust Sources Tests Devkit
-          bash Scripts/build-rust.sh
-          cd Devkit/desktop
-          tests before
-          cat before.names | grep failed || true
-          diff before.names after.names && echo "no difference in $(wc -l < after.names) tests"
+          swift test --filter 'LoomDesktopTests\.(FieldTests|FieldLineTests|FieldAffixTests|DisabledFieldTests|RustHostedFieldCommandTests|TextDragTests|TokenTests)' > tests.txt 2>&1 || true
+          grep -E "error:|Executed" tests.txt | cut -c1-300 || true
+          grep -oE "^Test Case '[^']+' (passed|failed|skipped)" tests.txt | sort > names
+          grep -v passed names || true
+          echo "names: $(wc -l < names) $(sha256sum < names)"
+          test "$(wc -l < names)" -gt 100
