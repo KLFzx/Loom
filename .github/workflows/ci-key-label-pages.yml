@@ -1,0 +1,80 @@
+name: Key labels in the pages
+
+on:
+  push:
+    branches: [ci-key-label-pages]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: 9a4768854f7925611ba45ba7c0f2d6256496bfa8
+  PAGES: 2555a5940b9685c2fa9178b1cc5cb5d6e4b87c63
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  LOOM_HOST_AVX2: 0
+
+jobs:
+  pages:
+    name: ${{ matrix.tree }}, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        tree: [before, after]
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { fetch-depth: 20, persist-credentials: false }
+      - name: The files from before
+        if: matrix.tree == 'before'
+        run: git checkout "$BASE" -- rust && rm rust/strings/src/key_labels.rs rust/compiler/tests/key_labels.rs
+      - name: Libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq ffmpeg libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config > /dev/null
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.4.4'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustc -V && swift --version
+      - name: The pages of the app
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://github.com/TelegramMessenger/telegram-macos "$RUNNER_TEMP/app"
+          cd "$RUNNER_TEMP/app"
+          git sparse-checkout set --no-cone '/packages/*/Sources/**/*.loom' '/packages/*/Sources/**/*.json' '/Telegram-Mac/en.lproj/'
+          git checkout -q "$PAGES" && git log -1 --format=%H
+      - name: The Rust library
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then powershell -ExecutionPolicy Bypass -File 'Scripts\build-rust.ps1'; else bash Scripts/build-rust.sh; fi > "$RUNNER_TEMP/rust.txt" 2>&1 || { tail -30 "$RUNNER_TEMP/rust.txt"; exit 1; }
+      - name: LoomDesktop
+        working-directory: Devkit/desktop
+        run: ./package.sh > "$RUNNER_TEMP/build.txt" 2>&1 || { grep -E "error" "$RUNNER_TEMP/build.txt" | head -20; tail -40 "$RUNNER_TEMP/build.txt"; exit 1; }
+      - name: Page tests
+        run: |
+          mkdir results; desktop="$PWD/Devkit/desktop/dist/LoomDesktop/LoomDesktop"; cd "$RUNNER_TEMP/app"
+          for file in $(grep -rl keyLabel --include=*.test.loom packages | sort); do
+            name=$(basename "$file" .test.loom); [ -f "${file%.test.loom}.loom" ] || { echo "== $name has no page"; continue; }
+            status=0
+            timeout 300 "$desktop" --test "$file" --prelude packages/LoomTelegram/Sources/LoomTelegram/Resources/prelude.loom --strings Telegram-Mac/en.lproj/Localizable.strings > "$GITHUB_WORKSPACE/results/$name.txt" 2>&1 || status=$?
+            echo "== $name: exit $status, $(tail -1 "$GITHUB_WORKSPACE/results/$name.txt" | cut -c1-200)"
+            grep -iE "fail|error|keyLabel" "$GITHUB_WORKSPACE/results/$name.txt" | cut -c1-400 | head -30 || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pages-${{ matrix.tree }}-${{ matrix.os }}
+          path: results
